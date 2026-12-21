@@ -49,8 +49,11 @@ RELOAD_KEYS = {"gateway", "seat", "tickets"}
 _ATTR = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 _FRACTION = re.compile(r"^([1-9][0-9]?)/([1-9][0-9]?)$")
 BRIEF_MAX = 1 << 20
-# Entrenched by construction (constitution/diff.py adds the resolved sovereignty paths): never removable.
-MANDATORY_ENTRENCHED = ("constitution", "sovereignty", "autonomy_acknowledged")
+# Entrenched by construction (constitution/diff.py adds the resolved sovereignty paths): never removable. Besides who
+# holds power, this covers what makes a host run a command: deploy.reload (run by office-gen after a switch) and the
+# ticket adapter's runner argv and paths (run by the adapter for every job).
+MANDATORY_ENTRENCHED = ("constitution", "sovereignty", "autonomy_acknowledged", "deploy", "tickets",
+                        "seats.*.tickets")
 
 
 class ModelError(ValueError):

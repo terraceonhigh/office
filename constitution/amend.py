@@ -73,7 +73,11 @@ def reload_plan(cur: Generation | None, tgt: Generation) -> list[dict]:
     """What must be reloaded after a switch, from the rendered files that changed. The gate re-reads policies and
     the bench through `current/` on every call, so those need nothing. agentgateway reads its config at start-up
     (and a bind-mounted file pins the old inode), a seat's engine file is mounted into its container, and the
-    ticket adapter loads its config once."""
+    ticket adapter loads its config once.
+
+    The commands come from the generation that was in force BEFORE the switch (the target's only at genesis, which
+    the root key signed): a proposal cannot have its own switch run a command it introduced. deploy.reload is
+    entrenched as well."""
     old = cur.file_hashes if cur else {}
     new = tgt.file_hashes
     changed = {k for k in set(old) | set(new) if old.get(k) != new.get(k)}
@@ -85,7 +89,7 @@ def reload_plan(cur: Generation | None, tgt: Generation) -> list[dict]:
             plan.append({"what": "seat", "seat": k[len("engines/"):-len(".toml")]})
     if "tickets.toml" in changed:
         plan.append({"what": "tickets"})
-    cmds = (tgt.doc.get("deploy") or {}).get("reload", {})
+    cmds = ((cur or tgt).doc.get("deploy") or {}).get("reload", {})
     for step in plan:
         argv = cmds.get(step["what"])
         step["argv"] = [a.replace("{seat}", step.get("seat", "")) for a in argv] if argv else None
@@ -108,8 +112,20 @@ class Constitution:
         if n is None:
             raise AmendError("no generation is in force yet: the first switch is genesis (generation 0, root-signed)")
         g = self.gens.load(n)
+        self._check_drift(g)
         bench = Bench(bench_dict(g.doc))
         return g, bench, check_constitution(g.doc["constitution"], bench)
+
+    def _check_drift(self, g: Generation) -> None:
+        """`current` must be where the last recorded switch put it. Moved by hand (a filesystem edit, not a switch),
+        nothing is amended on top of it: recover with break-glass, which names what is really in force."""
+        with self.store.transaction() as conn:
+            r = conn.execute("SELECT to_gen, to_hash FROM generation_switches ORDER BY switch_id DESC LIMIT 1"
+                             ).fetchone()
+        if r is not None and r["to_hash"] != g.hash:
+            raise AmendError(f"generations/current points at {g.n}, but the last switch on record was to generation "
+                             f"{r['to_gen']}: it was moved outside office-gen. Recover with break-glass (the root "
+                             "key); no amendment is filed, voted or enacted meanwhile")
 
     def _now(self) -> float:
         now = float(self.clock())
@@ -391,6 +407,8 @@ class Constitution:
         with self.gens.lock():
             cur_n = self.gens.current()
             cur = self.gens.verify(cur_n) if cur_n is not None else None
+            if cur is not None and how == "amendment":
+                self._check_drift(cur)
             tgt = self.gens.load(n)                     # re-verified under the lock, right before the flip
             if cur is not None and cur.hash == tgt.hash:
                 raise AmendError(f"generation {n} is already in force")
