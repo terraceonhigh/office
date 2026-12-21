@@ -9,7 +9,7 @@ from conftest import BASE_POLICY, call
 
 KEY = b"k" * 32
 BENCH = {
-    "court": {"panel_size": 3, "petition_min_reason": 20},
+    "court": {"panel_size": 3, "petition_min_reason": 20, "max_open_per_seat": 200},
     "identities": [
         {"id": "principal", "kind": "human", "tags": ["role:principal", "justice:*"]},
         {"id": "hana", "kind": "human", "tags": ["justice:*"]},
@@ -390,7 +390,7 @@ def test_agent_justices_only_advise_unless_the_class_is_delegated(court):
 
 
 TIERED = {
-    "court": {"panel_size": 1, "clerks": 0},
+    "court": {"panel_size": 1, "clerks": 0, "max_open_per_seat": 200},
     "tiers": [{"name": "lead", "sla_s": 100, "on_timeout": "escalate"},
               {"name": "director", "sla_s": 100, "on_timeout": "deny"},
               {"name": "exec", "sla_s": 100, "on_timeout": "pending"}],
@@ -432,7 +432,7 @@ def test_segregation_of_duties_excludes_sponsor_subject_and_conflicts(court):
         {"id": "dave", "kind": "human", "tags": ["justice:*"]},                   # the call's subject
         {"id": "manager", "kind": "human", "tags": ["justice:*"]},                # conflicted (the seat's chain)
         {"id": "fair", "kind": "human", "tags": ["justice:*"]}],
-        "conflicts": {"researcher": ["manager"]}}
+        "conflicts": {"researcher": ["manager"]}, "court": {"max_open_per_seat": 200}}
     gate, store, _ = court(bench=bench)
     for i in range(15):
         d = gate.decide(call(arguments={"channel": "#lab", "text": f"s{i}"}, subject="dave"))
@@ -759,3 +759,33 @@ def test_office_gate_cli_court_commands(tmp_path, capsys):
     assert run("warrant", "revoke", w["warrant_id"], "--as", "boss")[0] == 0
     rc, err = approve_cli.main(["--db", str(tmp_path / "g.db"), "--policies", str(pdir), "warrant", "list"]), None
     assert rc == 2                                     # no bench configured: refused, not a crash
+
+
+# ---- adversarial review fixes ----------------------------------------------------------------------------------- #
+def test_precedent_binds_to_the_subject(court):
+    gate, store, _ = court(bench=only_humans())
+    d = gate.decide(call(arguments={"channel": "#lab", "text": "a"}, subject="dave"))
+    gate.rule(d.case_id, trial_judge(store, d.case_id), "precedent", outcome="allow", vary=["text"])
+    assert gate.decide(call(arguments={"channel": "#lab", "text": "b"}, subject="dave")).verdict == "allow"
+    assert gate.decide(call(arguments={"channel": "#lab", "text": "b"}, subject="erin")).verdict == "pending"
+
+
+def test_forbid_wins_a_standing_refusal_beats_a_warrant_and_an_equal_grant(court):
+    gate, store, _ = court(bench=only_humans())
+    d = gate.decide(call(arguments={"channel": "#ops", "text": "a"}))
+    gate.rule(d.case_id, trial_judge(store, d.case_id), "precedent", outcome="deny", vary=["text"])
+    e = gate.decide(call(arguments={"channel": "#lab", "text": "a"}))
+    gate.rule(e.case_id, trial_judge(store, e.case_id), "precedent", outcome="allow", vary=["text", "channel"])
+    gate.issue_warrant("principal", "researcher", {"tools": ["chat.*"]})
+    r = gate.decide(call(arguments={"channel": "#ops", "text": "z"}))
+    assert r.verdict == "deny" and "refused" in r.reason
+    assert gate.decide(call(arguments={"channel": "#lab", "text": "z"})).verdict == "allow"
+
+
+def test_open_cases_per_seat_are_capped(court):
+    gate, _, _ = court(bench={**only_humans(), "court": {"max_open_per_seat": 2, "petition_min_reason": 20}})
+    assert [gate.decide(call(arguments={"channel": "#lab", "text": f"v{i}"})).verdict for i in range(3)] == \
+        ["pending", "pending", "deny"]
+    p = gate.decide(call(tool="delete_message", arguments={"id": 1}))
+    with pytest.raises(ValueError, match="docket full"):
+        gate.petition(p.audit_id, "researcher", "a long enough reason for the court to read")

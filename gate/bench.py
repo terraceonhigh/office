@@ -14,6 +14,8 @@ courts and warrants as unavailable: no warrant matches, no case is opened, gated
     agent_precedent = false           # may an agent judge's ruling set a shape precedent?
     petition_min_reason = 40          # characters; a petition needs a reason
     text_max = 4000
+    clerks = 1                        # advisory agent clerks drawn per case
+    max_open_per_seat = 20            # open cases per seat; past it, new asks and petitions are refused
 
     [[identities]]
     id = "principal"                  # free-form; for an agent, the seat id (jwt.sub)
@@ -48,7 +50,7 @@ _CLASS = {"name", "tools", "arg", "min", "max", "values", "trial_tier", "appeal_
 ON_TIMEOUT = ("pending", "escalate", "deny")
 COURT_DEFAULTS = {"trial_ttl_s": 86400.0, "appeal_ttl_s": 259200.0, "panel_size": 3, "panel_require_human": True,
                   "overturn_deny_human_only": True, "petition_judge_human": True, "agent_precedent": False,
-                  "petition_min_reason": 40, "text_max": 4000, "clerks": 1}
+                  "petition_min_reason": 40, "text_max": 4000, "clerks": 1, "max_open_per_seat": 20}
 KEY_MIN_BYTES = 32
 
 

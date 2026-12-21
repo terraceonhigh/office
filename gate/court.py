@@ -282,7 +282,8 @@ def make_precedent(conn, now, key, case, outcome, vary, binding, by) -> str:
     if case["warrant_id"]:
         r = conn.execute("SELECT body_hash FROM warrants WHERE warrant_id = ?", (case["warrant_id"],)).fetchone()
         warrant_hash = r["body_hash"] if r else None
-    body = {"v": 1, "precedent_id": pid, "actor": case["actor"], "target": case["target"], "tool": case["tool"],
+    body = {"v": 1, "precedent_id": pid, "actor": case["actor"], "subject": case["subject"], "target": case["target"],
+            "tool": case["tool"],
             "policy_version": case["policy_version"], "warrant_id": case["warrant_id"], "warrant_hash": warrant_hash,
             "shape": shape_of(args, vary), "outcome": outcome, "binding": bool(binding), "case_id": case["case_id"],
             "created_at": now, "created_by": by}
@@ -296,17 +297,22 @@ def make_precedent(conn, now, key, case, outcome, vary, binding, by) -> str:
     return pid
 
 
-def find_precedent(conn, key, actor, target, tool, version, arguments, warrants_by_id: dict) -> dict | None:
-    """The newest live, verified precedent whose shape matches. A warrant-bound one needs its warrant still live
-    (same body hash) and the call not clearly outside that warrant."""
+def find_precedent(conn, key, actor, subject, target, tool, version, arguments, warrants_by_id: dict,
+                   outcome=None) -> dict | None:
+    """A live, verified precedent whose shape matches, for the same seat, subject, tool and policy version. Binding
+    (panel, sovereign) before trial; at equal standing a refusal wins (forbid wins); then the newest. A
+    warrant-bound one needs its warrant still live (same body hash) and the call not clearly outside it."""
     rows = conn.execute("SELECT * FROM precedents WHERE actor=? AND target=? AND tool=? AND status='live' "
-                        "ORDER BY binding DESC, created_at DESC, precedent_id", (actor, target, tool)).fetchall()
+                        + ("AND outcome=? " if outcome else "") +
+                        "ORDER BY binding DESC, (outcome = 'deny') DESC, created_at DESC, precedent_id",
+                        (actor, target, tool, *([outcome] if outcome else []))).fetchall()
     for row in rows:
         if not verify(key, row["body_json"], row["sig"]):
             log.warning("precedent %s: bad signature, ignored", row["precedent_id"])
             continue
         b = json.loads(row["body_json"])
-        if (b["precedent_id"], b["actor"], b["target"], b["tool"]) != (row["precedent_id"], actor, target, tool):
+        if (b["precedent_id"], b["actor"], b["target"], b["tool"], b["outcome"]) != \
+                (row["precedent_id"], actor, target, tool, row["outcome"]) or b.get("subject") != subject:
             continue
         if b["policy_version"] != version or not shape_matches(b["shape"], arguments):
             continue
@@ -401,6 +407,11 @@ def open_case(conn, now, bench: Bench, policies, *, kind, stage, src: dict, dead
                                                                "escalated_from": escalated_from})
     event(conn, now, cid, "empaneled" if ids else "no_bench", None, {"bench": ids, "clerks": clerks})
     return case_row(conn, cid)
+
+
+def open_cases(conn, actor) -> int:
+    return conn.execute("SELECT COUNT(*) FROM cases WHERE actor=? AND status IN ('open','no_bench')",
+                        (actor,)).fetchone()[0]
 
 
 def case_row(conn, case_id) -> dict | None:
@@ -656,6 +667,8 @@ def petition(conn, now, bench: Bench, policies, audit_id, actor, text, call_view
     r = pol.tool(row["target"], row["tool"])
     if r is None or r.mode != "deny" or not r.appealable:
         raise ValueError("that entry is not appealable")
+    if open_cases(conn, actor) >= c["max_open_per_seat"]:
+        raise ValueError("docket full: too many open cases for this seat")
     if conn.execute("SELECT 1 FROM cases WHERE request_hash=? AND policy_version=? AND kind='petition' AND "
                     "stage='trial' AND status IN ('open','decided','no_bench')",
                     (row["request_hash"], row["policy_version"])).fetchone():

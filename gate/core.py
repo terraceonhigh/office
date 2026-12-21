@@ -354,9 +354,14 @@ class Gate:
                                  "outcome='allow' ORDER BY decided_at DESC LIMIT 1", (h, v_)).fetchone()
                 auth["case_id"] = c["case_id"] if c else None
                 return "allow", "approved", row["approval_id"], row["approver"], None, None
-        # 2. warrants: ask-list only (subset rule: a warrant never reaches allow or deny entries)
         ws = court.live_warrants(conn, now, key, actor, v_)
         by_id = {w["warrant_id"]: w for w in ws}
+        # 2. a standing refusal (deny-shape precedent) wins over any standing grant: forbid wins
+        p = court.find_precedent(conn, key, actor, subject, req.target, req.tool, v_, args, by_id, outcome="deny")
+        if p is not None:
+            auth.update(precedent_id=p["precedent_id"], case_id=p["case_id"])
+            return "deny", f"precedent {p['precedent_id']}: refused", None, None, None, None
+        # 3. warrants: ask-list only (subset rule: a warrant never reaches allow or deny entries)
         ambiguous = None
         if rule.mode == "gate":
             for w in ws:
@@ -371,14 +376,12 @@ class Gate:
                     return "allow", f"warrant {w['warrant_id']}", None, w["grantor"], None, None
                 if r == "ambiguous" and ambiguous is None:
                     ambiguous = w
-        # 3. precedent for this call's shape
-        p = court.find_precedent(conn, key, actor, req.target, req.tool, v_, args, by_id)
+        # 4. a standing grant (allow-shape precedent)
+        p = court.find_precedent(conn, key, actor, subject, req.target, req.tool, v_, args, by_id, outcome="allow")
         if p is not None:
             auth.update(precedent_id=p["precedent_id"], case_id=p["case_id"])
-            if p["outcome"] == "allow":
-                return "allow", f"precedent {p['precedent_id']}", None, p["created_by"], None, None
-            return "deny", f"precedent {p['precedent_id']}: refused", None, None, None, None
-        # 4. this exact request is on appeal, or was refused by a court: no second trial, no re-roll of the judge
+            return "allow", f"precedent {p['precedent_id']}", None, p["created_by"], None, None
+        # 5. this exact request is on appeal, or was refused by a court: no second trial, no re-roll of the judge
         c = conn.execute("SELECT case_id FROM cases WHERE request_hash=? AND policy_version=? AND stage='appeal' "
                          "AND status='open' ORDER BY created_at DESC LIMIT 1", (h, v_)).fetchone()
         if c is not None:
@@ -393,7 +396,7 @@ class Gate:
         if rule.mode == "deny":
             return "deny", "deny entry (appealable): petition with office petition <call_id> --text REASON", \
                 None, None, None, None
-        # 5. ask: an open request stays pending; otherwise open one and refer it to the trial court
+        # 6. ask: an open request stays pending; otherwise open one and refer it to the trial court
         if row is not None and row["expires_at"] > now:
             c = conn.execute("SELECT case_id FROM cases WHERE approval_id=? ORDER BY created_at DESC LIMIT 1",
                              (row["approval_id"],)).fetchone()
@@ -402,6 +405,8 @@ class Gate:
         if row is not None:
             conn.execute("UPDATE approvals SET status='expired' WHERE approval_id=? AND status='pending'",
                          (row["approval_id"],))
+        if court.open_cases(conn, actor) >= bench.court["max_open_per_seat"]:
+            return "deny", "docket full: too many open cases for this seat", None, None, None, None
         approval_id = uuid.uuid4().hex
         expires = now + float(policy.pending_ttl_s)
         conn.execute(
