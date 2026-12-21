@@ -154,7 +154,9 @@ for c in (os.path.join(pkg, "node_modules", "@openai", plat, "vendor", triple, "
     esac
     set -- "$codex_bin" exec
     [ -z "$events" ] || set -- "$@" --json
-    set -- "$@" -m "$model" -s read-only \
+    # --skip-git-repo-check: codex 0.179.0 refuses to start outside a trusted git checkout ("Not inside a trusted
+    # directory"), and /seat/workspace is the seat's own folder, not a repo (seen on the first real seat run).
+    set -- "$@" -m "$model" -s read-only --skip-git-repo-check \
         -c 'mcp_servers.office.command="python3"' \
         -c "mcp_servers.office.args=$args_json" \
         -c 'mcp_servers.office.default_tools_approval_mode="approve"' \

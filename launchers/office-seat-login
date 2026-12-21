@@ -19,10 +19,11 @@ if [ "$vendor" = agy ]; then
     [ "$(id -u)" = 0 ] || die "agy: run as root (it creates root-owned config the seat cannot change)"
     uid=${OFFICE_SEAT_UID:-1000}
     umask 022
-    for d in "$dir" "$dir/.gemini" "$dir/.gemini/antigravity-cli"; do
+    # agy writes beside both files (its login token, cache, config/projects/), so every directory is sticky 1777:
+    # the seat may add files, but cannot rename, replace or delete root's.
+    for d in "$dir" "$dir/.gemini" "$dir/.gemini/antigravity-cli" "$dir/.gemini/config"; do
         mkdir -p "$d" && chown 0:0 "$d" && chmod 1777 "$d"
     done
-    mkdir -p "$dir/.gemini/config" && chown 0:0 "$dir/.gemini/config" && chmod 0755 "$dir/.gemini/config"
     python3 -c '
 import json, os, sys
 home, root = sys.argv[1], sys.argv[2]

@@ -763,6 +763,10 @@ with `HOME=/seat/home/<name>`.
   egress allow-list, capabilities), so they reach nothing office.bash can't, but they are **not gate-audited**.
   Server-side tools (web search on Google's side) are outside the egress allow-list entirely. Gateway tools stay the
   only route to anything that spends or leaves the container.
+- Checked live 21 Dec 2026 (agy 1.6.1, a real Gemini Neon turn in a seat): asked to run `ls /` with its own command
+  tool, agy refused it ("Matches user-configured deny rule"), a native `read_file` was refused the same way, and the
+  Office `bash` tool ran. agy creates `config/projects/` and its token files itself, so every jail directory is
+  sticky 1777.
 - Events: `--output-format stream-json` lines keyed by `event` (`init`, `step_update`, `result{status, error}`);
   classifier rules in `runner/classify.py` (SUCCESS and an invalid-model ERROR observed; quota, auth-expiry and refusal
   shapes [A]). Egress needs Google's model and login hosts (observed: `daily-cloudcode-pa.googleapis.com`).
