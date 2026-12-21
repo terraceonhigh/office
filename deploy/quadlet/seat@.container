@@ -1,8 +1,16 @@
 # Podman quadlet template for one seat (SPEC section 4). %i = seat id.
 # Install in /etc/containers/systemd/ (rootful) or ~/.config/containers/systemd/ (rootless), then
 #   systemctl [--user] daemon-reload && systemctl [--user] start seat@researcher
-# Jobs: podman exec seat-researcher office-launch run "<prompt>"
-# Freeze a seat: delete /etc/office/seats/<seat>.jwt and its JWKS entry, then reload the gateway.
+# Image: deploy/images/seat.Containerfile. Before the first start:
+#   - the seat folder belongs to the seat user (uid 1000 in the image):
+#       podman unshare chown -R 1000:1000 /srv/office/seats/<seat>      (rootless; plain chown when rootful)
+#   - the runner's state dir is the host user's (container root's), mode 0700: mkdir -m 0700 /srv/office/runner-state/<seat>
+#   - the seat JWT is a podman secret: podman secret create office-seat-<seat>-jwt /etc/office/seats/<seat>.jwt
+# Jobs: podman exec seat-researcher office-runner run "<prompt>"
+#   (root in the container, with only the capabilities added below; it runs the harness as `seat` via
+#   --harness-user, which clears every capability, and keeps cooldowns/lock in /run/office-runner, which the seat
+#   user cannot write.)
+# Freeze a seat: delete the office-seat-<seat>-jwt secret and the key's JWKS entry, then reload the gateway.
 [Unit]
 Description=Office seat %i
 After=office-egress.service
@@ -10,17 +18,26 @@ Wants=office-egress.service
 
 [Container]
 ContainerName=seat-%i
-# [A] the seat image (Debian + python3 + harness + office_bash, `office` in /usr/local/bin) is built separately.
+# Built from deploy/images/seat.Containerfile.
 Image=localhost/office-seat:latest
 EnvironmentFile=/etc/office/seats/%i.env
-# The only writable mount: the seat folder (brief.md, handover.md, memory/, workspace/, scratch/, home/).
+# The only mount the seat user can write: the seat folder (brief.md, handover.md, memory/, workspace/, scratch/, home/).
 Volume=/srv/office/seats/%i:/seat:Z
-Volume=/etc/office/seats/%i.jwt:/run/office/seat.jwt:ro,Z
+# Runner-only state (runner-state.json, .runner.lock, runner-forks.json): root-owned 0700, never writable by `seat`.
+Volume=/srv/office/runner-state/%i:/run/office-runner:Z
+# The engine array, operator-owned (OFFICE_ENGINES_FILE in the image).
+Volume=/etc/office/seats/%i.engines.toml:/run/office/engines.toml:ro,Z
+# The seat JWT, readable by the seat user (the `office` CLI runs as `seat`); never in the environment.
+Secret=office-seat-%i-jwt,type=mount,target=/run/office/seat.jwt,uid=1000,gid=1000,mode=0400
 ReadOnly=true
 Tmpfs=/tmp
 Network=office-seats.network
-Environment=HTTPS_PROXY=http://office-egress:8888 HTTP_PROXY=http://office-egress:8888 NO_PROXY=office-gateway
+Environment=HTTPS_PROXY=http://office-egress:8888 HTTP_PROXY=http://office-egress:8888 NO_PROXY=office-gateway,127.0.0.1,localhost
 DropCapability=ALL
+# For the runner only (root): switch to `seat` for the harness (SETUID, SETGID), signal its process group (KILL),
+# chown context folders it creates (CHOWN), and remove the fork transcripts it made in the seat's claude folder
+# (DAC_OVERRIDE, FOWNER). Processes running as `seat` hold none of these.
+AddCapability=SETUID SETGID KILL CHOWN DAC_OVERRIDE FOWNER
 NoNewPrivileges=true
 PidsLimit=512
 Memory=4g

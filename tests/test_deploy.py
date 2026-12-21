@@ -2,6 +2,7 @@
 env and egress files carry the walls. SPEC sections 4-5, invariants 1, 7, 12. Network-free; no Podman needed."""
 import copy
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -100,7 +101,10 @@ def test_quadlet_template_walls():
         assert needle in text, needle
     volumes = [l for l in text.splitlines() if l.startswith("Volume=")]
     writable = [v for v in volumes if not v.rstrip().split(":")[-1].split(",").count("ro")]
-    assert len(writable) == 1 and ":/seat" in writable[0], volumes
+    # the seat folder, plus the runner's own state dir (root-owned 0700; the seat user can't write it)
+    assert sorted(v.split(":")[1] for v in writable) == ["/run/office-runner", "/seat"], volumes
+    assert "Secret=office-seat-%i-jwt,type=mount,target=/run/office/seat.jwt,uid=1000,gid=1000,mode=0400" in text
+    assert not any("seat.jwt" in v for v in volumes)
     net = (DEPLOY / "quadlet" / "office-seats.network").read_text()
     assert "Internal=true" in net
 
@@ -120,3 +124,72 @@ def test_egress_proxy_default_deny():
              if l.strip() and not l.startswith("#")]
     assert allow and all(l.startswith("^") and l.endswith("$") for l in allow)
     assert not any(l in ("^.*$", "^.+$") for l in allow)
+
+
+# --- images and the gateway pod (deploy/images, deploy/quadlet) ------------------------------------------------
+
+def _units():
+    return {p.name: p.read_text() for p in (DEPLOY / "quadlet").iterdir() if p.suffix in (".container", ".pod")}
+
+
+def _keys(text, key):
+    return [l.split("=", 1)[1].strip() for l in text.splitlines() if l.startswith(f"{key}=")]
+
+
+def test_every_container_unit_is_walled():
+    for name, text in _units().items():
+        if not name.endswith(".container"):
+            continue
+        for needle in ("ReadOnly=true", "DropCapability=ALL", "NoNewPrivileges=true", "Restart=always"):
+            assert needle in text, (name, needle)
+        assert "Privileged" not in text and "--privileged" not in text, name
+        for v in _keys(text, "Volume"):
+            assert v.split(":")[0].startswith(("/srv/office/", "/etc/office/")), (name, v)
+        # secrets only through podman secrets or read-only mounts, never as plain Environment= values
+        for e in _keys(text, "Environment"):
+            assert not re.search(r"(KEY|SECRET|TOKEN|JWT|PASSWORD)=", e.upper()), (name, e)
+
+
+def test_capabilities_only_where_the_runner_needs_them():
+    units = _units()
+    for name, text in units.items():
+        caps = _keys(text, "AddCapability")
+        if name == "seat@.container":
+            assert caps == ["SETUID SETGID KILL CHOWN DAC_OVERRIDE FOWNER"], caps
+        else:
+            assert caps == [], (name, caps)
+
+
+def test_gateway_pod_users_and_mounts():
+    units = _units()
+    agw, gate, kp = units["office-agentgateway.container"], units["office-gate.container"], units["seat-keyproxy@.container"]
+    assert _keys(agw, "Pod") == ["office-gateway.pod"] and _keys(gate, "Pod") == ["office-gateway.pod"]
+    users = {n: _keys(t, "User") for n, t in (("agw", agw), ("gate", gate), ("keyproxy", kp))}
+    assert all(len(u) == 1 and not u[0].startswith("0") for u in users.values()), users
+    assert len({u[0] for u in users.values()} | {"1000:1000"}) == 4, users          # all distinct from the seat
+    assert "/etc/office/agentgateway.json:/etc/office/agentgateway.json:ro" in agw
+    assert "target=SESSION_KEY" in agw and "SESSION_KEY=" not in agw.replace("target=SESSION_KEY", "")
+    assert "OFFICE_GATE_LISTEN=127.0.0.1:9070" in gate
+    assert "/etc/office/policies:/etc/office/policies:ro" in gate
+    assert _keys(kp, "Network") == ["seat@%i.container"]                             # the seat's own netns only
+    assert "target=/run/keyproxy/openrouter.key" in kp
+    for name, text in units.items():
+        if name.startswith("seat@"):
+            assert "policies" not in text and "agentgateway" not in text and "keyproxy" not in text, name
+
+
+def test_images_bake_in_no_credentials_and_run_unprivileged():
+    seat = (DEPLOY / "images" / "seat.Containerfile").read_text()
+    gw = (DEPLOY / "images" / "gateway.Containerfile").read_text()
+    for name, text in (("seat", seat), ("gateway", gw)):
+        for line in text.splitlines():
+            if line.lstrip().startswith(("ENV", "ARG")) or line.startswith("    "):
+                assert not re.search(r"(API_KEY|SECRET|TOKEN|PASSWORD|JWT)\s*=", line.upper()), (name, line)
+        assert "COPY . " not in text and "ADD " not in text, name
+        assert "sha256sum -c" in text, name                                          # downloads are verified
+    assert "useradd --uid 1000" in seat and "OFFICE_HARNESS_USER=seat" in seat
+    assert "OFFICE_RUNNER_STATE_DIR=/run/office-runner" in seat and "chmod 0700 /run/office-runner" in seat
+    assert "COPY gate" not in seat and "COPY keyproxy" not in seat                   # no gate or key code in a seat
+    assert re.search(r"^USER 1103:1103$", gw, re.M)
+    ignore = (ROOT / ".containerignore").read_text().split()
+    assert ".git" in ignore and ".venv" in ignore and "gate/_gen" in ignore

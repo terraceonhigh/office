@@ -1,0 +1,34 @@
+# agentgateway in the gateway pod (SPEC section 4). Unmodified release binary (Apache-2.0), checksum-verified in
+# deploy/images/gateway.Containerfile; runs as uid 1101 (agw).
+# Before the first start:
+#   - /etc/office/agentgateway.json from deploy/agentgateway/config.example.json, checked with deploy.check_config;
+#     readable by the container user, and mounted read-only: with a writable file and no session key, agentgateway
+#     rewrites it to store a generated key (seen with 1.8.1);
+#   - /etc/office/jwks.json, the seats' public keys;
+#   - podman secret create office-agentgateway-session-key <file holding 64 hex characters>
+[Unit]
+Description=Office agentgateway
+Requires=office-gate.service
+After=office-gate.service
+
+[Container]
+ContainerName=office-agentgateway
+Pod=office-gateway.pod
+Image=localhost/office-gateway:latest
+User=1101:1101
+Volume=/etc/office/agentgateway.json:/etc/office/agentgateway.json:ro,Z
+Volume=/etc/office/jwks.json:/etc/office/jwks.json:ro,Z
+Secret=office-agentgateway-session-key,type=env,target=SESSION_KEY
+ReadOnly=true
+Tmpfs=/tmp
+DropCapability=ALL
+NoNewPrivileges=true
+PidsLimit=256
+Memory=1g
+Exec=agentgateway -f /etc/office/agentgateway.json
+
+[Service]
+Restart=always
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,31 @@
+# The gate (ExtMcp gRPC on 127.0.0.1:9070) in the gateway pod (SPEC section 3.6). Runs as uid 1102 (gate) and is the
+# only writer of the approvals + audit DB. Policies are mounted read-only here and never into a seat.
+# Approvals: podman exec office-gate python -m gate.approve_cli --db /var/lib/office/gate.db \
+#              --policies /etc/office/policies list | show ID | approve ID --as you@example.org
+# Optional webhook: put OFFICE_APPROVAL_WEBHOOK=https://... in /etc/office/gate.env.
+[Unit]
+Description=Office gate (policy, approvals, caps, audit)
+
+[Container]
+ContainerName=office-gate
+Pod=office-gateway.pod
+Image=localhost/office-gateway:latest
+User=1102:1102
+Environment=OFFICE_GATE_DB=/var/lib/office/gate.db OFFICE_POLICY_DIR=/etc/office/policies OFFICE_GATE_LISTEN=127.0.0.1:9070
+EnvironmentFile=-/etc/office/gate.env
+# The DB directory: owned by the gate user (U), owner-only.
+Volume=/srv/office/gate:/var/lib/office:Z,U
+Volume=/etc/office/policies:/etc/office/policies:ro,Z
+ReadOnly=true
+Tmpfs=/tmp
+DropCapability=ALL
+NoNewPrivileges=true
+PidsLimit=128
+Memory=512m
+Exec=python -m gate.extmcp_server
+
+[Service]
+Restart=always
+
+[Install]
+WantedBy=default.target

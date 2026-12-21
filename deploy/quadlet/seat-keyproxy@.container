@@ -1,0 +1,36 @@
+# keyproxy sidecar for one seat (SPEC section 10). %i = seat id. Only for seats with a `key:` engine (opencode via
+# OpenRouter). It joins the seat container's network namespace, so it listens on the seat's own 127.0.0.1:9081
+# (launchers/opencode/office.json) and no other seat can reach it. The key never enters the seat container.
+# Before the first start:
+#   - /etc/office/keyproxy/<seat>.toml from keyproxy/example.toml, with
+#       listen = "127.0.0.1:9081", upstream_proxy = "http://office-egress:8888",
+#       key_file = "/run/keyproxy/openrouter.key"
+#     and ^openrouter\.ai$ uncommented in deploy/egress/allow.txt;
+#   - podman secret create office-seat-<seat>-openrouter-key <key file>
+# Image: deploy/images/gateway.Containerfile (keyproxy is stdlib; it runs as uid 1103 there).
+[Unit]
+Description=Office keyproxy for seat %i
+Requires=seat@%i.service
+After=seat@%i.service
+
+[Container]
+ContainerName=seat-%i-keyproxy
+Image=localhost/office-gateway:latest
+User=1103:1103
+# [A] quadlet 5.x: a `.container` name here joins that container's network namespace.
+Network=seat@%i.container
+Volume=/etc/office/keyproxy/%i.toml:/etc/office/keyproxy.toml:ro,Z
+Secret=office-seat-%i-openrouter-key,type=mount,target=/run/keyproxy/openrouter.key,uid=1103,gid=1103,mode=0400
+ReadOnly=true
+Tmpfs=/tmp
+DropCapability=ALL
+NoNewPrivileges=true
+PidsLimit=64
+Memory=256m
+Exec=python -m keyproxy.server --config /etc/office/keyproxy.toml
+
+[Service]
+Restart=always
+
+[Install]
+WantedBy=default.target

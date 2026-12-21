@@ -524,15 +524,30 @@ belong to the host.
 - **`deploy/quadlet/seat@.container`** (Podman quadlet template; `%i` = seat id):
   - `ContainerName=seat-%i`: Podman enforces one copy per host.
   - `EnvironmentFile=/etc/office/seats/%i.env`.
-  - `Volume=/srv/office/seats/%i:/seat:Z`: the only writable mount.
-  - `Volume=/etc/office/seats/%i.jwt:/run/office/seat.jwt:ro,Z`.
+  - `Volume=/srv/office/seats/%i:/seat:Z`: the only mount the seat user can write.
+  - `Volume=/srv/office/runner-state/%i:/run/office-runner:Z`: the runner's state, root-owned 0700.
+  - `Volume=/etc/office/seats/%i.engines.toml:/run/office/engines.toml:ro,Z`.
+  - `Secret=office-seat-%i-jwt,type=mount,target=/run/office/seat.jwt,uid=1000,gid=1000,mode=0400`.
   - `ReadOnly=true`, `Tmpfs=/tmp`.
   - `Network=office-seats.network`: `Internal=true`, so there's no route out except the proxy.
-  - `Environment=HTTPS_PROXY=http://office-egress:8888 HTTP_PROXY=... NO_PROXY=office-gateway`.
-  - `DropCapability=ALL`, `NoNewPrivileges=true`, `PidsLimit=512`, `Memory=4g`.
+  - `Environment=HTTPS_PROXY=http://office-egress:8888 HTTP_PROXY=... NO_PROXY=office-gateway,127.0.0.1,localhost`.
+  - `DropCapability=ALL`, then `AddCapability=SETUID SETGID KILL CHOWN DAC_OVERRIDE FOWNER` for the root runner
+    only (the harness runs as `seat`, which clears them), `NoNewPrivileges=true`, `PidsLimit=512`, `Memory=4g`.
   - `Restart=always`.
-  - `Exec=office-launch idle`: the container waits; jobs are `podman exec seat-X office-launch run "<prompt>"`.
+  - `Exec=office-launch idle`: the container waits; jobs are `podman exec seat-X office-runner run "<prompt>"`.
 - **`deploy/quadlet/office-seats.network`**: `Internal=true`.
+- **`deploy/images/seat.Containerfile`**: Debian slim, python3, the harnesses (codex via npm, opencode release
+  binary with sha256 check, claude via npm [A]), `office_bash`/`runner`/`launchers` in `/opt/office`, `office`,
+  `office-launch` and `office-runner` in `/usr/local/bin`; user `seat` (uid 1000); no credentials. The container's
+  user is root so `podman exec` is the runner; it drops to `seat` for every harness (`OFFICE_HARNESS_USER=seat`,
+  `OFFICE_RUNNER_STATE_DIR=/run/office-runner`).
+- **`deploy/images/gateway.Containerfile`**: agentgateway (release binary, sha256-checked), the gate in a venv with
+  pinned grpcio/protobuf and stubs generated at build, keyproxy; users `agw` 1101, `gate` 1102, `keyproxy` 1103.
+- **`deploy/quadlet/office-gateway.pod`** + **`office-agentgateway.container`** + **`office-gate.container`**: one
+  network namespace on `office-seats` (alias `office-gateway`); config, JWKS and policies read-only;
+  `SESSION_KEY` from a podman secret; the gate DB in a volume owned by the gate user.
+- **`deploy/quadlet/seat-keyproxy@.container`**: keyproxy in the seat container's network namespace
+  (`Network=seat@%i.container`), key from a podman secret, never in the seat.
 - **`deploy/quadlet/office-egress.container`**: tinyproxy (GPL-2.0, unmodified image, not linked or vendored). It sits on both `office-seats` and the default network.
 - **`deploy/egress/tinyproxy.conf`** plus `deploy/egress/allow.txt`:
   - `FilterDefaultDeny Yes`, `FilterType ere`, `ConnectPort 443`.
@@ -664,7 +679,8 @@ codex exec -m $OFFICE_MODEL -s read-only
     - The cwd starts in the seat folder; a `cwd` outside it is rejected before anything runs.
     - Every command is logged.
 12. **Walls are the boundary.** In-seat measures (cwd, env filter) are conveniences. The boundary is:
-    - the container: one writable mount, a read-only root, no capabilities, an internal network;
+    - the container: one mount the seat user can write, a read-only root, no capabilities for the seat user
+      (only the root runner holds a few), an internal network;
     - the egress allow-list;
     - the JWT-scoped gateway.
 
@@ -704,8 +720,10 @@ DESIGN section 9. `python -m runner check [--config FILE]` and `python -m runner
     and at most one distinct `sub:` login per harness (no account rotation within a vendor).
 - **State dir.** `runner-state.json`, `.runner.lock` and `runner-forks.json` live in `--state-dir`
   (`OFFICE_RUNNER_STATE_DIR`), default the seat folder for back-compat. Recommended: a runner-owned directory outside
-  the seat, created 0700; it protects only if the seat's uid cannot write it (a runner run by `podman exec` as the
-  seat user can) [A]. tickets: per-seat `state_dir` (host path, where the lock is probed) and `runner_state_dir` (as
+  the seat, created 0700; it protects only if the seat's uid cannot write it. `--harness-user NAME|UID[:GID]`
+  (`OFFICE_HARNESS_USER`) runs the harness as another user (`Popen(user=, group=, extra_groups=[])`; the PDEATHSIG
+  preexec runs after the id switch); it requires `--state-dir` outside the seat folder (exit 64) and refuses a state
+  dir that user owns or can write (exit 2). Context folders the runner creates are chowned to that user. tickets: per-seat `state_dir` (host path, where the lock is probed) and `runner_state_dir` (as
   the runner sees it, passed as `--state-dir`); a `state_dir` inside any seat folder is refused.
 - **Walk.** A non-blocking flock in the state dir (second job: exit 4, nothing launched). Each job starts
   at the top and skips engines cooling down (`runner-state.json`, keyed by harness/model/effort/auth, so
@@ -818,10 +836,14 @@ authenticate the seat.
 - runner: the harness-error-line shape that gates broad stderr auth words is assumed [A]; a harness that prints a
   login failure on stderr in another shape, with no event, is classed task (stop and report), not auth;
 - runner: by default `runner-state.json`, `.runner.lock` and `runner-forks.json` are in the seat folder, so the seat
-  can change its own cooldowns; `--state-dir` moves them, but no shipped deploy unit runs the runner as a uid the
-  seat can't write as [A]. `handover.md` is still seat-written content in the restart prompt (fenced, not trusted);
-- deploy: `seat@.container` does not yet mount `/run/office/engines.toml`, and there is no keyproxy sidecar
-  unit;
+  can change its own cooldowns. `--state-dir` plus `--harness-user` fixes that, and `seat@.container` uses both; that
+  unit has not been started yet [A]. The runner is then root in the seat container with SETUID, SETGID, KILL, CHOWN,
+  DAC_OVERRIDE and FOWNER, so its own file handling in the seat folder must stay symlink-safe (it opens seat paths
+  one component at a time with O_NOFOLLOW). `handover.md` is still seat-written content in the restart prompt (fenced, not trusted);
+- deploy: images (`deploy/images/*.Containerfile`) and units (`seat@`, `seat-keyproxy@`, `office-gateway.pod`,
+  `office-agentgateway`, `office-gate`) are hadolint-clean and unit-tested but not built or started [A]; the
+  quadlet features they rely on (`Network=<name>.container`, `NetworkAlias=` in a `.pod`, `Secret=` with
+  `uid`/`mode`) are unverified on a real Podman;
 - keyproxy: no seat authentication; bind it where only that seat can connect;
 - tickets: the gate's subject for a ticket job is the seat JWT's `office_subject`, not the labeller; the labeller is
   only in the adapter's own audit log (fix: a short-lived per-job JWT carrying `office_subject`);

@@ -6,4 +6,6 @@
 # [A] subscription login/refresh hosts, unverified:
 ^auth\.openai\.com$
 ^claude\.ai$
+# Only for seats with a keyproxy sidecar (opencode via OpenRouter); keyproxy's own upstream_proxy goes here:
+# ^openrouter\.ai$
 # The gateway is reached directly on office-seats (NO_PROXY=office-gateway), not through this proxy.

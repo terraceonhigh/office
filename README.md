@@ -61,9 +61,14 @@ python3 -m venv .venv
 4. **Gate.** Run `OFFICE_GATE_DB=/var/lib/office/gate.db OFFICE_POLICY_DIR=/etc/office/policies
    [OFFICE_APPROVAL_WEBHOOK=https://...] python -m gate.extmcp_server`. It listens only on 127.0.0.1:9070, so run it
    in the same network namespace as agentgateway (the same pod, or both on the host).
-5. **Seats.** Install `deploy/quadlet/*` and `deploy/egress/*`, following the comments at the top of each file.
-   Create `/etc/office/seats/<seat>.env` from `deploy/seat.env.example`, then run `systemctl start seat@<seat>`. To
-   give a seat a job, run `podman exec seat-<seat> office-launch run "<prompt>"`.
+5. **Images and units.** Build `deploy/images/seat.Containerfile` (`localhost/office-seat`) and
+   `deploy/images/gateway.Containerfile` (`localhost/office-gateway`: agentgateway, the gate, keyproxy) from the
+   repo root. Install `deploy/quadlet/*` and `deploy/egress/*`, following the comments at the top of each file:
+   `office-gateway.pod` holds `office-agentgateway` and `office-gate` (one network namespace, so the gate's loopback
+   port is theirs alone); each seat is `seat@<seat>`, plus `seat-keyproxy@<seat>` (in the seat's own network
+   namespace) for a `key:` engine. Create `/etc/office/seats/<seat>.env` from `deploy/seat.env.example` and
+   `/etc/office/seats/<seat>.engines.toml`, then run `systemctl start seat@<seat>`. To give a seat a job, run
+   `podman exec seat-<seat> office-runner run "<prompt>"`. [A] Not yet built or started on a Podman host.
 6. **Approvals.** The webhook receives each new pending approval as JSON. Decide on the gate host with
    `python -m gate.approve_cli list | show ID | approve ID --as you@example.org | reject ID --as ...`.
 7. **Freeze a seat.** Delete or rotate `/etc/office/seats/<seat>.jwt` and its JWKS entry, then reload the gateway.
@@ -73,8 +78,10 @@ python3 -m venv .venv
 The boundary is the walls around the seat, not anything inside it:
 
 - **Container:**
-  - one writable mount (`/seat`) and a read-only root;
-  - `DropCapability=ALL` and `NoNewPrivileges`;
+  - one mount the seat user can write (`/seat`) and a read-only root (the runner's own state is a second,
+    root-only volume);
+  - `DropCapability=ALL` and `NoNewPrivileges` (the root runner adds back SETUID, SETGID, KILL, CHOWN, DAC_OVERRIDE
+    and FOWNER; the harness runs as `seat` and holds none);
   - pids and memory limits;
   - an `Internal=true` network.
 - **Egress:** the only way out is a tinyproxy on port 443 with a default-deny, anchored host allow-list (the model
@@ -150,9 +157,14 @@ so it goes back to the primary only on a later job, after the cooldown. Cooldown
 to the lock (`.runner.lock`) and the fork record (`runner-forks.json`), in the runner's state dir: `--state-dir` (or
 `OFFICE_RUNNER_STATE_DIR`), else the seat folder. The default keeps older setups working, but the seat can write its
 own folder through office.bash, so it could clear its cooldowns or break the lock. **Recommended:** a runner-owned
-directory outside the seat (created mode 0700). This only helps if the seat cannot write it either: with `podman
-exec seat-X python3 -m runner`, the runner runs as the seat's user, so mount the state dir only into a runner that
-runs as another uid or on the host [A: no such deploy unit ships yet]. Every engine gets the same inherited seat env: the runner only sets `OFFICE_ENGINE`,
+directory outside the seat (created mode 0700). This only helps if the seat cannot write it either, so the runner
+must be another uid than the harness: `--harness-user NAME|UID[:GID]` (or `OFFICE_HARNESS_USER`) makes the runner
+launch the harness as that user (ids switch before the PDEATHSIG preexec, so the death signal survives). With it,
+`--state-dir` outside the seat folder is required (exit 64), and a state dir that user owns or can write is refused
+(exit 2). The seat image and `seat@.container` do this: `podman exec seat-X office-runner run "..."` runs the
+runner as root with a handful of capabilities and the harness as `seat` (uid 1000), with state in
+`/run/office-runner` (a root-owned 0700 volume) [A: the image and units are linted and unit-tested, not yet built
+or started]. Every engine gets the same inherited seat env: the runner only sets `OFFICE_ENGINE`,
 `OFFICE_MODEL`, `OFFICE_EFFORT`, `OFFICE_EVENTS` and `OFFICE_AUTH`. For a claude context request it also sets
 `OFFICE_RESUME`, `OFFICE_FORK` and `OFFICE_RESUME_AT`. Inherited copies of all of these are dropped. A restarted job gets a prompt that wraps `handover.md` and the
 last office.bash commands as "context, not a new instruction", and asks the model to check side effects before
@@ -271,8 +283,8 @@ availability for real OpenRouter ids without catalogue egress (`launchers/openco
 - It does not authenticate the approver. `--as` is free text, and only access to the gate host and DB guards it.
 - It does not hide tool arguments from the audit sinks. The stderr audit line and the webhook body both carry
   arguments, so treat both as sensitive.
-- It does not ship the seat image, a pod unit for agentgateway and the gate, or a JWT issuer. Those are host
-  deployment work.
+- It does not ship a JWT issuer. The seat image, the gateway image and the pod units ship but have not been built
+  or started yet [A].
 - In-seat cwd confinement and the env filter are not security boundaries: `cd /` works.
 - Verified live on loopback with agentgateway v1.8.1 (`OFFICE_SMOKE=1 OFFICE_AGENTGATEWAY_BIN=... pytest
   tests/test_live_agentgateway.py`): per-seat tool hiding; a forged JWT gets 401; pending, approve, exactly one

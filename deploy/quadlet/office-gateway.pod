@@ -1,0 +1,17 @@
+# The gateway pod: agentgateway and the gate share one network namespace, so the gate's 127.0.0.1:9070 is reachable
+# from agentgateway and from nothing else (seats are on office-seats, outside this pod). Members:
+# office-agentgateway.container and office-gate.container (both from deploy/images/gateway.Containerfile).
+[Unit]
+Description=Office gateway pod (agentgateway + gate)
+
+[Pod]
+PodName=office-gateway
+# Seats reach the gateway here as office-gateway:3000 (SPEC section 5).
+Network=office-seats.network
+# [A] the network the upstream tool servers and the OTel collector are on; adjust to the host.
+Network=podman
+# [A] makes the pod resolvable as office-gateway on office-seats.
+NetworkAlias=office-gateway
+
+[Install]
+WantedBy=default.target

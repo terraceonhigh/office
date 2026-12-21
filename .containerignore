@@ -1,0 +1,11 @@
+.git
+.venv
+.cache
+.pytest_cache
+**/__pycache__
+**/*.pyc
+gate/_gen
+tests
+docs
+node_modules
+*.log
