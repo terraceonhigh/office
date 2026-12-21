@@ -260,7 +260,16 @@ class Gate:
             skip_caps = False
             if absolute and caps:
                 lf, st = court.find_lift(conn, now, key, bench, actor, h, v_)
-                skip_caps = st != "ok" or lf["cap_override"]
+                if st == "ok":
+                    skip_caps = bool(lf["cap_override"])
+                elif st == "none":         # no lift: caps matter only if an allow precedent would let it run
+                    pa = court.find_precedent(conn, key, actor, subject, req.target, req.tool, v_, args, {},
+                                              outcome="allow")
+                    pd = court.find_precedent(conn, key, actor, subject, req.target, req.tool, v_, args, {},
+                                              outcome="deny")
+                    skip_caps = pd is not None or pa is None or not court.absolute_precedent_ok(conn, now, bench, pa)
+                else:                      # cooling off: the call waits, nothing runs
+                    skip_caps = True
             for c in caps:
                 if skip_caps:
                     break

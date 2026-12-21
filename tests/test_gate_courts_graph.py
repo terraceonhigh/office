@@ -613,3 +613,44 @@ def test_sole_sovereign_lifts_through_the_court(make):
     assert json.loads(sup["bench_json"]) == ["principal"] and sup["quorum"] == 1
     vote(gate, sup, "principal")
     assert gate.decide(call(**SHELL)).verdict == "pending"                  # cooling off
+
+
+def test_caps_hold_under_a_precedent_over_an_absolute_entry(make):
+    pol = copy.deepcopy(BASE_POLICY)
+    pol["caps"].append({"name": "shell-rate", "tools": ["host.shell"], "count_max": 1, "window_s": 3600})
+    gate, store, _, _ = make(graph(1, absolute_precedent=True), policy=pol)
+    sup = petition_to_supreme(gate, store)
+    vote(gate, sup, "h1", "precedent", outcome="allow", vary=["cmd"])
+    assert gate.decide(call(**SHELL)).verdict == "allow"                    # through the lift
+    d = gate.decide(call(**{**SHELL, "arguments": {"cmd": "ls"}}))
+    assert d.verdict == "deny" and d.reason == "cap shell-rate exceeded"   # the precedent never skips caps
+
+
+def test_the_requester_never_votes_on_its_own_lift(make):
+    b = graph(3)
+    b["identities"].append({"id": "researcher", "kind": "agent", "tags": ["justice:*", "justice:sup"]})
+    b["courts"][1]["binding"] = "any"
+    from gate.bench import AUTONOMY_ACK
+    b["autonomy_acknowledged"] = AUTONOMY_ACK
+    gate, store, _, _ = make(b)
+    sup = petition_to_supreme(gate, store)
+    assert "researcher" not in json.loads(sup["bench_json"])
+    r = gate.selfservice("researcher", "rule", {"case_id": sup["case_id"], "verb": "leave",
+                                                "request_hash": sup["request_hash"], "reason": "mine"})
+    assert not r["ok"] and "not on this case's bench" in r["error"]
+    r = gate.selfservice("researcher", "rule", {"case_id": sup["case_id"], "verb": "leave", "reason": "x",
+                                                "request_hash": sup["request_hash"], "who": "h1"})
+    assert not r["ok"] and "unexpected arguments" in r["error"]            # no way to name another voter
+
+
+def test_revote_after_withdraw(make):
+    gate, store, _, _ = make(graph(3))
+    sup = petition_to_supreme(gate, store)
+    vote(gate, sup, "h1")
+    gate.withdraw(sup["case_id"], "h1")
+    vote(gate, sup, "h1", "deny")
+    out = vote(gate, sup, "h2", "deny")
+    assert out["outcome"] == "deny"                                          # ayes can no longer reach 2 of 3
+    with pytest.raises(ValueError, match="case is decided"):
+        vote(gate, sup, "h3")                                               # a late vote after the deciding one
+    assert gate.decide(call(**SHELL)).verdict == "deny"
