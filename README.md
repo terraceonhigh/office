@@ -163,7 +163,9 @@ events, stderr and exit code. It is not a chain of ifs.
 | hung | no event for `--liveness-s` (default 1200 s) | kill the process group, retry once, then fail over. If the success result was already seen, it is ok, not a rerun | |
 | (all failed or cooling) | | stop | 3 |
 
-Other exits: 4 busy (another job holds the seat), 64 usage. Error detail is redacted (key-, JWT- and token-shaped
+Other exits: 4 busy (another job holds the seat), 64 usage (an unknown flag, or a number out of range: a
+non-positive or non-finite `--liveness-s`, a negative backoff or cooldown, `--retry-max` above 100 and so on), 70
+internal (an uncaught exception in the runner itself, never 1, which means the task failed). Error detail is redacted (key-, JWT- and token-shaped
 strings) before it reaches the state file, the announce line or the JSON result. Announcements (switches, stops,
 sponsor alerts) go out as an Office tool call when `--announce-tool` / `OFFICE_ANNOUNCE_TOOL` is set.
 
@@ -300,6 +302,10 @@ office context reset [--note "..."]                # restart fresh from handover
 A stuck command can never stall a seat indefinitely. There are three layers:
 1. **Per call:** `office.bash` kills the command's process group at the model-set `timeout_s`. The seat ceiling `OFFICE_BASH_MAX_TIMEOUT_S` (default 900 s) refuses any call that asks for longer, and nothing runs. Long work is detached (`nohup CMD > LOG 2>&1 &`) and checked in later calls.
 2. **Harness backstop:** the launchers set the harness's own MCP tool timeout to the ceiling + 60 s (Claude `MCP_TOOL_TIMEOUT`, Codex `mcp_servers.office.tool_timeout_sec`). So even a wedged server returns an error to the model instead of blocking the turn.
+   The runner's `--liveness-s` (no harness event for that long = hung) must therefore be larger than
+   `OFFICE_BASH_MAX_TIMEOUT_S + 60` (960 s with the default ceiling): a model-set command that legitimately runs to
+   the ceiling produces no events meanwhile. `runner run` refuses to start otherwise (exit 64, naming both
+   numbers). Raise `--liveness-s` together with the ceiling.
 3. **Seat:** the container's health check and `Restart=` restart a seat that stops making progress. The seat resumes from its `handover.md`.
 
 ## Engines and accounts

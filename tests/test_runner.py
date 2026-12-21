@@ -12,7 +12,8 @@ import pytest
 
 from runner import classify as C
 from runner.config import ConfigError, from_dict, load
-from runner.run import EXIT_BUSY, EXIT_CONFIG, EXIT_EXHAUSTED, EXIT_OK, EXIT_TASK, LOCK_NAME, STATE_NAME, Runner, main
+from runner.run import (EXIT_BUSY, EXIT_CONFIG, EXIT_EXHAUSTED, EXIT_INTERNAL, EXIT_OK, EXIT_TASK, EXIT_USAGE, LOCK_NAME,
+                        STATE_NAME, Runner, main)
 
 ROOT = Path(__file__).resolve().parent.parent
 FIX = ROOT / "tests" / "fixtures" / "runner"
@@ -584,3 +585,81 @@ def test_crash_fails_over_without_retry_or_cooldown(rig):
     assert len(rig.launches("claude/m1")) == 1
     st = json.loads((rig.seat / STATE_NAME).read_text())
     assert not any(v.get("cooldown_until") for v in st["engines"].values())
+
+
+# --- CLI numbers and exit codes (no traceback, never exit 1 for a runner problem) ----------------------------
+
+def _cfg(rig):
+    cfg = rig.tmp / "engines.toml"
+    cfg.write_text('[[engines]]\nharness = "claude"\nmodel = "m1"\nauth = "none"\n')
+    return cfg
+
+
+@pytest.mark.parametrize("flag,value", [
+    ("--liveness-s", "0"), ("--liveness-s", "-5"), ("--liveness-s", "nan"), ("--liveness-s", "inf"),
+    ("--backoff-s", "-1"), ("--retry-max", "-1"), ("--retry-max", "100000000000"), ("--retry-max", "1.5"),
+    ("--quota-used-pct", "0"), ("--quota-used-pct", "101"), ("--quota-cooldown-s", "-1"),
+    ("--auth-cooldown-s", "nan"), ("--context-lines", "-3"), ("--ctx-max-ops", "x"),
+])
+def test_cli_bad_numbers_are_usage_not_traceback(rig, capsys, flag, value):
+    rig.script("claude/m1", {"fixture": "claude_ok.jsonl"})
+    rc = main(["run", "do the task", "--config", str(_cfg(rig)), "--seat-dir", str(rig.seat), f"{flag}={value}"])
+    assert rc == EXIT_USAGE
+    err = capsys.readouterr().err
+    assert "Traceback" not in err and flag in err
+    assert not rig.launches()
+
+
+def test_cli_unknown_command_and_flag_are_usage_not_config(rig):
+    assert main(["bogus"]) == EXIT_USAGE
+    assert main(["check", "--no-such-flag"]) == EXIT_USAGE
+    assert EXIT_USAGE not in (EXIT_TASK, EXIT_CONFIG)
+
+
+def test_cli_uncaught_exception_is_internal_not_task(rig, monkeypatch, capsys):
+    import runner.run as R
+
+    def boom(*a, **k):
+        raise RuntimeError("bug sk-abcdefghijklmnopqrstuvwxyz")
+    monkeypatch.setattr(R, "load", boom)
+    rc = main(["check", "--config", str(_cfg(rig)), "--seat-dir", str(rig.seat)])
+    assert rc == EXIT_INTERNAL and rc not in (EXIT_TASK, EXIT_CONFIG, EXIT_USAGE)
+    out = json.loads(capsys.readouterr().out)
+    assert out["status"] == "internal" and "sk-abc" not in out["detail"]
+
+
+def test_runner_refuses_nonsense_numbers_when_built_directly(rig):
+    for kw in ({"liveness_s": 0}, {"liveness_s": float("nan")}, {"backoff_s": -1}, {"retry_max": -1}):
+        with pytest.raises(ValueError):
+            Runner(engines("claude/m1"), rig.seat, env=rig.env, **kw)
+
+
+def test_huge_retry_max_cannot_overflow_backoff(rig):
+    rig.script("claude/m1", {"fixture": "claude_overloaded.jsonl", "exit": 1})
+    r = rig.runner(engines("claude/m1"), retry_max=40)
+    res = r.run("do the task")
+    assert res.status == "exhausted" and len(rig.launches()) == 41
+    assert max(rig.sleeps) <= 300
+
+
+# --- liveness vs the office.bash ceiling ----------------------------------------------------------------------
+
+@pytest.mark.parametrize("bash_max,liveness,ok", [
+    (None, 1200, True), (None, 960, False), (None, 961, True), ("", 960, False),
+    ("1800", 1200, False), ("1800", 1861, True), ("abc", 5000, False), ("0", 5000, False),
+])
+def test_liveness_must_outlast_the_bash_ceiling(rig, monkeypatch, capsys, bash_max, liveness, ok):
+    rig.script("claude/m1", {"fixture": "claude_ok.jsonl"})
+    for k, v in rig.env.items():
+        monkeypatch.setenv(k, v)
+    if bash_max is None:
+        monkeypatch.delenv("OFFICE_BASH_MAX_TIMEOUT_S", raising=False)
+    else:
+        monkeypatch.setenv("OFFICE_BASH_MAX_TIMEOUT_S", bash_max)
+    rc = main(["run", "do the task", "--config", str(_cfg(rig)), "--seat-dir", str(rig.seat),
+               "--liveness-s", str(liveness)])
+    if ok:
+        assert rc == EXIT_OK and len(rig.launches()) == 1
+    else:
+        assert rc == EXIT_USAGE and not rig.launches()
+        assert "OFFICE_BASH_MAX_TIMEOUT_S" in capsys.readouterr().err

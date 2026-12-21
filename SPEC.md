@@ -716,7 +716,10 @@ DESIGN section 9. `python -m runner check [--config FILE]` and `python -m runner
   | hung (no event for `--liveness-s`, default 1200) | kill the group, retry once, then fail over; ok if a success result was already seen | |
   | every engine failed or cooling | stop | 3 |
 
-  Usage errors exit 64. Detail text is passed through `classify.redact()` before it reaches the state file,
+  Usage errors exit 64: unknown flags, and numbers out of range (non-finite; `--liveness-s` <= 0; negative
+  backoff or cooldowns; `--retry-max` or `--ctx-max-ops` above 100; `--quota-used-pct` outside (0, 100]). `run` also
+  exits 64 when `--liveness-s` <= `OFFICE_BASH_MAX_TIMEOUT_S` (default 900) + 60, because a silent office.bash command
+  that long would be killed as hung. An uncaught exception in the runner exits 70 (internal), never 1. Detail text is passed through `classify.redact()` before it reaches the state file,
   the announce line or the JSON result.
 - **Known deviations** (decisions pending): `auth` is a load-time check only, with no per-engine login dir
   at runtime; an unexplained crash, including death by signal, is task, not failover as DESIGN says.
@@ -755,10 +758,7 @@ authenticate the seat.
   job can overlap it (fix: `PR_SET_PDEATHSIG` plus a SIGTERM handler that kills the group);
 - runner: a recovered transient signal outranks the final task failure, and broad stderr AUTHN words
   (`401`, `oauth`) can cause needless failover and sponsor alerts (bounded, not loops);
-- runner: no overall time cap per attempt or job; liveness 1200 s is safe only while
-  `OFFICE_BASH_MAX_TIMEOUT_S + 60` stays below it;
-- runner: CLI numbers are not validated (non-positive liveness, negative backoff, huge retry-max raise and
-  exit 1, which collides with task);
+- runner: no overall time cap per attempt or job;
 - runner: `runner-state.json`, `.runner.lock` and `handover.md` are seat-writable, so the seat can change its
   own cooldowns or forge the end-of-context delimiter in the restart prompt;
 - deploy: `seat@.container` does not yet mount `/run/office/engines.toml`, and there is no keyproxy sidecar

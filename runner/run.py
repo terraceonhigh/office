@@ -23,13 +23,16 @@ inherited environment: the same seat JWT/env goes to every engine and nothing is
 which of the seat's own login folders the vendor harness reads (office-launch); it grants nothing.
 Context requests: after an ok harness turn the runner applies a pending `office context cut|reset|compact` request
 from the seat folder (runner/context.py) and continues the job, at most --ctx-max-ops times per job.
-Exit codes: 0 ok, 1 task, 2 config (also: bad engine config or state file), 3 exhausted, 4 busy, 64 usage.
+Exit codes: 0 ok, 1 task, 2 config (also: bad engine config or state file), 3 exhausted, 4 busy, 64 usage (bad
+flags or numbers, including --liveness-s not above OFFICE_BASH_MAX_TIMEOUT_S + 60), 70 internal error (an uncaught
+exception in the runner itself; never 1, which means the task failed).
 """
 from __future__ import annotations
 
 import argparse
 import fcntl
 import json
+import math
 import os
 import queue
 import shutil
@@ -55,6 +58,10 @@ STATE_NAME = "runner-state.json"
 LOCK_NAME = ".runner.lock"
 COMMANDS_LOG = Path("scratch") / "office-bash" / "commands.jsonl"
 EXIT_OK, EXIT_TASK, EXIT_CONFIG, EXIT_EXHAUSTED, EXIT_BUSY, EXIT_USAGE = 0, 1, 2, 3, 4, 64
+EXIT_INTERNAL = 70                                   # EX_SOFTWARE: a bug in the runner, not the task's failure
+BASH_MAX_TIMEOUT_DEFAULT = 900                       # office-launch: ${OFFICE_BASH_MAX_TIMEOUT_S:-900}
+LIVENESS_MARGIN_S = 60                               # the harness MCP tool timeout is the bash ceiling + 60 s
+MAX_BACKOFF_EXP = 30                                 # 2 ** 30 * backoff_s is far past backoff_max_s; no overflow
 SET_KEYS = ("OFFICE_ENGINE", "OFFICE_MODEL", "OFFICE_EFFORT", "OFFICE_EVENTS", "OFFICE_AUTH",
             "OFFICE_RESUME", "OFFICE_RESUME_AT", "OFFICE_FORK")
 MAX_LINE = 4 << 20
@@ -119,6 +126,10 @@ class Runner:
                  context_lines: int = 50, context_max_chars: int = 20000, ctx_max_ops: int = 5,
                  clock: Callable[[], float] = time.time, sleep: Callable[[float], None] = time.sleep,
                  announce: Callable[[str], None] | None = None, seat: str | None = None):
+        for name, v, lo in (("liveness_s", liveness_s, None), ("backoff_s", backoff_s, 0),
+                            ("backoff_max_s", backoff_max_s, 0), ("retry_max", retry_max, 0)):
+            if not (isinstance(v, (int, float)) and math.isfinite(v) and (v > 0 if lo is None else v >= lo)):
+                raise ValueError(f"{name} must be a finite number {'> 0' if lo is None else '>= 0'}, got {v!r}")
         self.engines, self.seat_dir = engines, Path(seat_dir)
         self.launcher = tuple(launcher)
         self.env = dict(os.environ if env is None else env)
@@ -380,7 +391,7 @@ class Runner:
                         self.announce(f"stopped on config error, no failover ({e.key}): {sig.detail}")
                     return res
                 if sig.cls == C.RETRY and retries < self.retry_max:
-                    self.sleep(min(self.backoff_max_s, self.backoff_s * (2 ** retries)))
+                    self.sleep(min(self.backoff_max_s, self.backoff_s * (2 ** min(retries, MAX_BACKOFF_EXP))))
                     retries += 1
                     continue                                   # the same launch again (a resume stays a resume)
                 if sig.cls == C.CRASH:
@@ -521,20 +532,72 @@ def _inside(path: Path, root: Path) -> bool:
     return p == r or p.startswith(r.rstrip(os.sep) + os.sep)
 
 
+class _Parser(argparse.ArgumentParser):
+    """argparse exits 2 on a usage error, which is EXIT_CONFIG here: usage errors exit EXIT_USAGE instead."""
+
+    def error(self, message):
+        self.print_usage(sys.stderr)
+        self.exit(EXIT_USAGE, f"{self.prog}: error: {message}\n")
+
+
+def _number(kind=float, lo=None, hi=None, lo_open=False):
+    """An argparse type: a finite number within [lo, hi] (lo excluded when lo_open). NaN and inf are refused."""
+    def conv(text: str):
+        try:
+            v = kind(text)
+        except (TypeError, ValueError):
+            raise argparse.ArgumentTypeError(f"not a{'n integer' if kind is int else ' number'}: {text!r}")
+        if not math.isfinite(v):
+            raise argparse.ArgumentTypeError(f"must be finite: {text!r}")
+        if lo is not None and (v <= lo if lo_open else v < lo):
+            raise argparse.ArgumentTypeError(f"must be {'>' if lo_open else '>='} {lo:g}: {text!r}")
+        if hi is not None and v > hi:
+            raise argparse.ArgumentTypeError(f"must be <= {hi:g}: {text!r}")
+        return v
+    conv.__name__ = kind.__name__
+    return conv
+
+
+DAY = 86400.0
+
+
+def bash_max_timeout_s(env) -> int:
+    """The seat's office.bash ceiling as office-launch reads it (unset or empty: 900). ValueError if not a positive
+    integer, which office.bash would refuse too."""
+    raw = (env.get("OFFICE_BASH_MAX_TIMEOUT_S") or "").strip() or str(BASH_MAX_TIMEOUT_DEFAULT)
+    if not raw.isdigit() or int(raw) < 1:
+        raise ValueError(f"OFFICE_BASH_MAX_TIMEOUT_S={raw!r} is not a positive integer")
+    return int(raw)
+
+
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(prog="office-runner", description=__doc__.split("\n")[0])
+    """Every outcome is one of the documented exit codes. An uncaught exception is EXIT_INTERNAL, never 1."""
+    try:
+        return _main(argv)
+    except SystemExit as x:                                # argparse --help / usage errors
+        return x.code if isinstance(x.code, int) else EXIT_USAGE
+    except Exception as x:                                 # a runner bug must not read as "the task failed"
+        print(json.dumps({"status": "internal", "exit_code": EXIT_INTERNAL,
+                          "detail": C.redact(f"{type(x).__name__}: {x}")[:500]}))
+        return EXIT_INTERNAL
+
+
+def _main(argv: list[str] | None) -> int:
+    ap = _Parser(prog="office-runner", description=__doc__.split("\n")[0])
     ap.add_argument("cmd", choices=("check", "run"))
     ap.add_argument("prompt", nargs="?")
     ap.add_argument("--config", default=os.environ.get("OFFICE_ENGINES_FILE", DEFAULT_CONFIG))
     ap.add_argument("--seat-dir", default=os.environ.get("OFFICE_SEAT_ROOT", "/seat"))
-    ap.add_argument("--liveness-s", type=float, default=1200)
-    ap.add_argument("--retry-max", type=int, default=3)
-    ap.add_argument("--backoff-s", type=float, default=5)
-    ap.add_argument("--quota-used-pct", type=float, default=90)
-    ap.add_argument("--quota-cooldown-s", type=float, default=3600)
-    ap.add_argument("--auth-cooldown-s", type=float, default=3600)
-    ap.add_argument("--context-lines", type=int, default=50)
-    ap.add_argument("--ctx-max-ops", type=int, default=5, help="context requests applied per job, at most")
+    ap.add_argument("--liveness-s", type=_number(float, 0, 7 * DAY, lo_open=True), default=1200,
+                    help="no harness event for this long = hung; must exceed OFFICE_BASH_MAX_TIMEOUT_S + 60")
+    ap.add_argument("--retry-max", type=_number(int, 0, 100), default=3)
+    ap.add_argument("--backoff-s", type=_number(float, 0, DAY), default=5)
+    ap.add_argument("--quota-used-pct", type=_number(float, 0, 100, lo_open=True), default=90)
+    ap.add_argument("--quota-cooldown-s", type=_number(float, 0, 8 * DAY), default=3600)
+    ap.add_argument("--auth-cooldown-s", type=_number(float, 0, 8 * DAY), default=3600)
+    ap.add_argument("--context-lines", type=_number(int, 0, 10000), default=50)
+    ap.add_argument("--ctx-max-ops", type=_number(int, 0, 100), default=5,
+                    help="context requests applied per job, at most")
     ap.add_argument("--announce-tool", default=os.environ.get("OFFICE_ANNOUNCE_TOOL", ""))
     ap.add_argument("--announce-args", default=os.environ.get("OFFICE_ANNOUNCE_ARGS", "{}"))
     ap.add_argument("--announce-text-arg", default="text")
@@ -557,6 +620,18 @@ def main(argv: list[str] | None = None) -> int:
         assert isinstance(base, dict)
     except (ValueError, AssertionError):
         print("--announce-args must be a JSON object", file=sys.stderr)
+        return EXIT_USAGE
+    # A long, silent office.bash command must not look hung: liveness has to outlast the seat's bash ceiling plus
+    # the harness's MCP tool timeout margin (office-launch sets that to the ceiling + 60 s).
+    try:
+        bash_max = bash_max_timeout_s(os.environ)
+    except ValueError as x:
+        print(f"office-runner: {x}", file=sys.stderr)
+        return EXIT_USAGE
+    if a.liveness_s <= bash_max + LIVENESS_MARGIN_S:
+        print(f"office-runner: --liveness-s {a.liveness_s:g} must exceed OFFICE_BASH_MAX_TIMEOUT_S + "
+              f"{LIVENESS_MARGIN_S} = {bash_max + LIVENESS_MARGIN_S}: a silent office.bash command that long would "
+              f"be killed as hung", file=sys.stderr)
         return EXIT_USAGE
     r = Runner(engines, a.seat_dir, liveness_s=a.liveness_s, retry_max=a.retry_max, backoff_s=a.backoff_s,
                quota_used_pct=a.quota_used_pct, quota_cooldown_s=a.quota_cooldown_s,
