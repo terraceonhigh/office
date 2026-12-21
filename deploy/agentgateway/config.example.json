@@ -36,7 +36,8 @@
     "targets": [
       {"name": "chat", "mcp": {"host": "http://127.0.0.1:7101/mcp"}},
       {"name": "mail", "mcp": {"host": "http://127.0.0.1:7102/mcp"}},
-      {"name": "host", "mcp": {"host": "http://127.0.0.1:7103/mcp"}}
+      {"name": "host", "mcp": {"host": "http://127.0.0.1:7103/mcp"}},
+      {"name": "office", "mcp": {"host": "http://127.0.0.1:9071/mcp"}}
     ]
   }
 }

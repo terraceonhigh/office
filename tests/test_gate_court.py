@@ -662,3 +662,48 @@ def test_old_database_gets_new_audit_columns(tmp_path):
     s = Store(tmp_path / "old.db")
     s.append_audit({"ts": 1.0, "verdict": "deny", "reason": "x", "warrant_id": "w-1"})
     assert s.audit()[0]["warrant_id"] == "w-1"
+
+
+# ---- deploy, stub target, seat CLI ------------------------------------------------------------------------------ #
+def test_cel_rules_route_appealable_denies_only_and_office_is_reserved():
+    from deploy.check_config import cel_rules
+    from gate.policy import Policy, PolicyError
+    rules = cel_rules({"researcher": Policy.from_dict(court_policy())})
+    chat = next(r for r in rules if '"chat"' in r)
+    assert '"delete_message"' in chat and not any('"host"' in r for r in rules)
+    with pytest.raises(PolicyError, match="reserved"):
+        Policy.from_dict({"seat": "s", "sponsor": "x", "tools": [{"target": "office", "name": "x", "mode": "allow"}]})
+
+
+def test_office_target_stub_lists_tools_and_refuses_calls():
+    from gate.court import SELF_TARGET
+    from gate.core import Gate
+    from gate.office_target import handle
+    names = [t["name"] for t in handle({"id": 1, "method": "tools/list"})["result"]["tools"]]
+    assert sorted(names) == sorted(Gate.SELF_TOOLS) and SELF_TARGET == "office"
+    assert handle({"id": 2, "method": "tools/call", "params": {"name": "warrants"}})["result"]["isError"]
+    assert handle({"method": "notifications/initialized"}) is None
+
+
+def test_office_cli_court_replies(capsys):
+    from office_bash import cli
+    ok = {"error": {"code": -32603, "message": "office", "data": {"status": "office", "ok": True, "result": [1]}}}
+    assert cli.court_reply(ok) == 0 and json.loads(capsys.readouterr().out) == [1]
+    no = {"error": {"code": -32603, "message": "office", "data": {"status": "office", "ok": False, "error": "x"}}}
+    assert cli.court_reply(no) == 2
+    assert cli.court_reply({"result": {"content": []}}) == 4         # upstream answered: the gate did not intercept
+    assert cli.court_reply({"error": {"code": -32603, "message": "guardrail check failed"}}) == 2
+    import argparse
+    a = argparse.Namespace(cmd="rule", case_id="c-1", verb="precedent", outcome="allow", vary="text, id", reason="r")
+    assert cli.court_args(a) == {"case_id": "c-1", "verb": "precedent", "outcome": "allow", "vary": ["text", "id"],
+                                 "reason": "r"}
+
+
+def test_example_bench_loads_and_it_is_registry_not_a_default_justice():
+    from pathlib import Path
+    from gate.bench import load_bench
+    b = load_bench(Path(__file__).resolve().parent.parent / "deploy" / "bench.example.toml")
+    assert sorted(j.id for j in b.justices("pay")) == ["clerk", "finance-lead"]
+    assert "registry" not in [j.id for j in b.justices("chat")] and "registry" in [j.id for j in b.justices("host")]
+    assert b.classify("pay", "create_payment", {"amount": 10})["name"] == "spend-small"
+    assert b.classify("pay", "create_payment", {})["trial_tier"] == "director"       # unreadable: senior class

@@ -150,6 +150,8 @@ def _tool_rule(i: int, d: Any) -> ToolRule:
     where = f"tools[{i}]"
     _unknown(d, _TOOL_KEYS, where)
     target = _str(_req(d, "target", where), f"{where}.target")
+    if target == "office":
+        raise PolicyError(f"{where}.target: 'office' is reserved for the seat's channel to the gate")
     name = _str(_req(d, "name", where), f"{where}.name")
     mode = _req(d, "mode", where)
     mode = MODE_ALIASES.get(mode, mode) if isinstance(mode, str) else mode

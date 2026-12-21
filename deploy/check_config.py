@@ -49,13 +49,16 @@ def _q(s: str) -> str:
 
 
 def cel_rules(policies: dict) -> list[str]:
-    """One mcpAuthorization rule per (seat, target): the tools with mode allow or gate, sorted. Deny/unlisted are absent."""
+    """One mcpAuthorization rule per (seat, target): the tools with mode allow or gate (ask), plus appealable deny
+    entries (a court can lift one, so the gateway must be able to route it; the gate still refuses it until then).
+    Absolute deny entries and unlisted tools are absent. The reserved `office` target needs no rule: the gate answers
+    those calls before the rules run."""
     rules = []
     for seat in sorted(policies):
         pol = policies[seat]
         by_target: dict[str, set] = {}
         for r in pol.tools:
-            if r.mode in ("allow", "gate"):
+            if r.mode in ("allow", "gate") or (r.mode == "deny" and r.appealable):
                 by_target.setdefault(r.target, set()).add(r.name)
         for target in sorted(by_target):
             names = ", ".join(_q(n) for n in sorted(by_target[target]))

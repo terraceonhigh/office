@@ -5,6 +5,18 @@
   office-gate approve APPROVAL_ID --as APPROVER [--ttl SECONDS]
   office-gate reject APPROVAL_ID --as APPROVER [--reason TEXT]
 
+Warrants and courts (SPEC 3.7; need --bench / OFFICE_BENCH_FILE and --key / OFFICE_GATE_KEY_FILE):
+  office-gate warrant issue --as PRINCIPAL --grantee SEAT (--tool GLOB ... | --scope-file TOML) [--args-json JSON]
+                            [--strict-args] [--count-max N --window-s S] [--not-before EPOCH] [--expires-in S]
+                            [--irrevocable] [--note TEXT]
+  office-gate warrant list [--grantee SEAT] [--live] | show ID | revoke ID --as PRINCIPAL [--reason TEXT]
+  office-gate adjudicate list [--as JUDGE] [--status open|all] | show CASE
+  office-gate adjudicate rule CASE deny|leave|precedent --as JUDGE [--outcome allow|deny] [--vary A,B] [--reason T]
+  office-gate adjudicate appeal CASE --as PRINCIPAL [--text TEXT]        (the office appeals a grant)
+  office-gate adjudicate sovereign CASE deny|leave|precedent --as PRINCIPAL [--outcome] [--vary] [--reason]
+  office-gate precedent list [--seat SEAT] [--all] | overrule ID --as PRINCIPAL [--reason T] | export [--min-count N]
+  office-gate courts stats
+
 --db / OFFICE_GATE_DB and --policies / OFFICE_POLICY_DIR name the store and policy directory.
 Output is JSON. Exit 0 on success, 2 on a refused action (ValueError), 1 on any other error.
 Never runs inside a seat: the policy dir and DB are not mounted there.
@@ -15,8 +27,11 @@ import argparse
 import json
 import os
 import sys
+import time
+import tomllib
 from pathlib import Path
 
+from .bench import FileBench
 from .core import Gate
 from .policy import DirPolicySource
 from .store import Store
@@ -41,7 +56,115 @@ def _parser() -> argparse.ArgumentParser:
     rj.add_argument("approval_id")
     rj.add_argument("--as", dest="approver", required=True)
     rj.add_argument("--reason", default="")
+    p.add_argument("--bench", default=os.environ.get("OFFICE_BENCH_FILE"), help="bench TOML (OFFICE_BENCH_FILE)")
+    p.add_argument("--key", default=os.environ.get("OFFICE_GATE_KEY_FILE"), help="gate HMAC key (OFFICE_GATE_KEY_FILE)")
+
+    w = sub.add_parser("warrant", help="standing approvals").add_subparsers(dest="sub", required=True)
+    wi = w.add_parser("issue")
+    wi.add_argument("--as", dest="who", required=True)
+    wi.add_argument("--grantee", required=True)
+    wi.add_argument("--tool", action="append", default=[], help="'target.tool' glob (repeatable)")
+    wi.add_argument("--scope-file", help="TOML with tools = [...], [args.*], strict_args (policy vocabulary)")
+    wi.add_argument("--args-json", help="argument constraints as JSON, in the policy's vocabulary")
+    wi.add_argument("--strict-args", action="store_true")
+    wi.add_argument("--count-max", type=int)
+    wi.add_argument("--window-s", type=float)
+    wi.add_argument("--not-before", type=float)
+    wi.add_argument("--expires-in", type=float, help="seconds from now")
+    wi.add_argument("--irrevocable", action="store_true")
+    wi.add_argument("--note", default="")
+    wl = w.add_parser("list")
+    wl.add_argument("--grantee")
+    wl.add_argument("--live", action="store_true")
+    w.add_parser("show").add_argument("id")
+    wr = w.add_parser("revoke")
+    wr.add_argument("id")
+    wr.add_argument("--as", dest="who", required=True)
+    wr.add_argument("--reason", default="")
+
+    a = sub.add_parser("adjudicate", help="the court docket").add_subparsers(dest="sub", required=True)
+    al = a.add_parser("list")
+    al.add_argument("--as", dest="who")
+    al.add_argument("--status", default="open")
+    a.add_parser("show").add_argument("case")
+    for name in ("rule", "sovereign"):
+        r = a.add_parser(name)
+        r.add_argument("case")
+        r.add_argument("verb", choices=("deny", "leave", "precedent"))
+        r.add_argument("--as", dest="who", required=True)
+        r.add_argument("--outcome", choices=("allow", "deny"))
+        r.add_argument("--vary", default="", help="comma-separated argument names the precedent generalises over")
+        r.add_argument("--reason", default="")
+    aa = a.add_parser("appeal")
+    aa.add_argument("case")
+    aa.add_argument("--as", dest="who", required=True)
+    aa.add_argument("--text", default="")
+
+    pr = sub.add_parser("precedent").add_subparsers(dest="sub", required=True)
+    pl = pr.add_parser("list")
+    pl.add_argument("--seat")
+    pl.add_argument("--all", action="store_true")
+    po = pr.add_parser("overrule")
+    po.add_argument("id")
+    po.add_argument("--as", dest="who", required=True)
+    po.add_argument("--reason", default="")
+    pe = pr.add_parser("export")
+    pe.add_argument("--min-count", type=int, default=3)
+    sub.add_parser("courts").add_subparsers(dest="sub", required=True).add_parser("stats")
     return p
+
+
+def _court_cmd(args, gate, store):
+    vary = [x for x in getattr(args, "vary", "").split(",") if x.strip()]
+    if args.cmd == "warrant":
+        if args.sub == "issue":
+            scope = {"tools": list(args.tool)}
+            if args.scope_file:
+                scope = tomllib.loads(Path(args.scope_file).read_text(encoding="utf-8"))
+                scope["tools"] = list(scope.get("tools", [])) + list(args.tool)
+            if args.args_json:
+                scope["args"] = json.loads(args.args_json)
+            if args.strict_args:
+                scope["strict_args"] = True
+            caps = None
+            if args.count_max is not None or args.window_s is not None:
+                caps = {"count_max": args.count_max, "window_s": args.window_s}
+            return gate.issue_warrant(args.who, args.grantee, scope, caps=caps, not_before=args.not_before,
+                                      expires_at=None if args.expires_in is None else time.time() + args.expires_in,
+                                      revocable=not args.irrevocable, note=args.note)
+        if args.sub == "list":
+            return gate.warrants(grantee=args.grantee, live_only=args.live)
+        if args.sub == "show":
+            out = [w for w in gate.warrants() if w["warrant_id"] == args.id]
+            if not out:
+                raise ValueError("no such warrant")
+            return out[0]
+        return gate.revoke_warrant(args.id, args.who, args.reason)
+    if args.cmd == "adjudicate":
+        if args.sub == "list":
+            return gate.docket(judge=args.who, status=None if args.status == "all" else args.status)
+        if args.sub == "show":
+            out = gate.case(args.case)
+            if out is None:
+                raise ValueError("no such case")
+            return out
+        if args.sub == "rule":
+            return gate.rule(args.case, args.who, args.verb, args.outcome, vary, args.reason, via="cli")
+        if args.sub == "sovereign":
+            return gate.sovereign(args.case, args.who, args.verb, args.outcome, vary, args.reason)
+        return gate.appeal(args.case, args.who, args.text)
+    if args.cmd == "precedent":
+        if args.sub == "list":
+            where, params = ([] if args.all else ["status = 'live'"]), []
+            if args.seat:
+                where.append("actor = ?")
+                params.append(args.seat)
+            return [{**json.loads(r["body_json"]), "status": r["status"], "overruled_by": r["overruled_by"]}
+                    for r in store.rows("precedents", " AND ".join(where), params, "created_at")]
+        if args.sub == "overrule":
+            return gate.overrule(args.id, args.who, args.reason)
+        return gate.export_precedent(args.min_count)
+    return gate.stats()
 
 
 def main(argv=None) -> int:
@@ -63,10 +186,13 @@ def main(argv=None) -> int:
             if not args.policies:
                 print("office-gate: --policies or OFFICE_POLICY_DIR is required", file=sys.stderr)
                 return 1
-            gate = Gate(DirPolicySource(Path(args.policies)), store)
-            if args.cmd == "approve":
+            bench = FileBench(args.bench, args.key) if args.bench and args.key else None
+            gate = Gate(DirPolicySource(Path(args.policies)), store, bench=bench)
+            if args.cmd in ("warrant", "adjudicate", "precedent", "courts"):
+                out = _court_cmd(args, gate, store)
+            elif args.cmd == "approve":
                 out = gate.approve(args.approval_id, args.approver, ttl_s=args.ttl)
-            else:
+            elif args.cmd == "reject":
                 out = gate.reject(args.approval_id, args.approver, reason=args.reason)
     except ValueError as e:
         print(f"office-gate: refused: {e}", file=sys.stderr)

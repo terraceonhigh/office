@@ -415,7 +415,7 @@ class Gate:
                                deadline=expires, approval_id=approval_id,
                                warrant_id=ambiguous["warrant_id"] if ambiguous else None)
         auth["case_id"] = case["case_id"]
-        return "pending", "approval pending (referred to the court)", approval_id, None, approval_id, case["case_id"]
+        return "pending", "approval pending", approval_id, None, approval_id, case["case_id"]
 
     @staticmethod
     def _audit_row(req, now, actor, subject, approver, args_json, h, version, verdict, reason, approval_id,
@@ -534,12 +534,12 @@ class Gate:
     # -- courts and warrants (SPEC 3.7): every write in one gate transaction ------------------------------------- #
     def _close_case_by_approval(self, conn, now, approval, approver, verb) -> None:
         """office-gate approve/reject on a request the court holds: only its trial judge or the sovereign."""
-        if self.bench is None:
-            return
         case = conn.execute("SELECT * FROM cases WHERE approval_id = ? AND status IN ('open','no_bench','expired') "
                             "ORDER BY created_at DESC LIMIT 1", (approval["approval_id"],)).fetchone()
         if case is None:
             return
+        if self.bench is None:
+            raise ValueError("the court holds this request: decide it with the bench configured (--bench, --key)")
         bench = self.bench.bench()
         who = bench.get(approver)
         on_bench = who is not None and _same_id(who.id, (json.loads(case["bench_json"]) or [""])[0]) \

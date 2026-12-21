@@ -8,7 +8,10 @@ What it proves, through agentgateway itself (SPEC 0.1, 11):
   (b) a gated call comes back as a JSON-RPC error (-32603) whose data is the gate's mcp_error; `office call --wait`
       re-sends it, a human approves the exact hash, and the call runs upstream exactly once;
   (c) gate down: the call is denied (failClosed), nothing reaches upstream;
-  (d) count caps hold across separate MCP sessions.
+  (d) count caps hold across separate MCP sessions;
+  (e) the reserved `office` target (a stdio stub upstream) is answered by the gate itself: a principal's warrant is
+      listed to the seat and lets its call run; an agent seat sitting as trial judge reads its docket and grants
+      leave through its own JWT, and the held call then runs once.
 The config is generated from deploy/agentgateway/config.example.json and must pass deploy.check_config first.
 """
 from __future__ import annotations
@@ -42,6 +45,25 @@ RESEARCHER, COUNTER = "researcher", "counter"
 SUBJECT = "dave@example.org"
 APPROVER = "carol@example.org"
 UPSTREAM_TOOLS = {"chat": ["read_messages", "send_message"], "mail": ["send"], "host": ["shell"]}
+BENCH = """
+[court]
+clerks = 0
+
+[[classes]]
+name = "chat-routine"
+tools = ["chat.*"]
+agents_bind = true
+
+[[identities]]
+id = "carol@example.org"
+kind = "human"
+tags = ["role:principal"]
+
+[[identities]]
+id = "counter"
+kind = "agent"
+tags = ["justice:*"]
+"""
 COUNTER_POLICY = """
 seat = "counter"
 sponsor = "erin@example.org"
@@ -136,6 +158,13 @@ class Stack:
         pols["mcpAuthorization"]["rules"] = cel_rules(policies)
         pols["mcpGuardrails"]["processors"][0]["host"] = f"127.0.0.1:{self.gate_port}"
         cfg["mcp"]["targets"] = [{"name": t, "mcp": {"host": self.upstream.url(t)}} for t in UPSTREAM_TOOLS]
+        self.target_port = free_port()
+        cfg["mcp"]["targets"].append({"name": "office",
+                                      "mcp": {"host": f"http://127.0.0.1:{self.target_port}/mcp"}})
+        self.bench, self.keyfile = tmp / "bench.toml", tmp / "gate.key"
+        self.bench.write_text(BENCH)
+        self.keyfile.write_bytes(os.urandom(32).hex().encode())
+        self.keyfile.chmod(0o600)
         problems = check(cfg, policies)
         assert problems == [], problems
         self.cfg_path = tmp / "agentgateway.json"
@@ -166,10 +195,16 @@ class Stack:
 
     def start_gate(self):
         env = {**os.environ, "PYTHONPATH": str(ROOT), "OFFICE_GATE_DB": str(self.db),
-               "OFFICE_POLICY_DIR": str(self.pdir), "OFFICE_GATE_LISTEN": f"127.0.0.1:{self.gate_port}"}
+               "OFFICE_POLICY_DIR": str(self.pdir), "OFFICE_GATE_LISTEN": f"127.0.0.1:{self.gate_port}",
+               "OFFICE_BENCH_FILE": str(self.bench), "OFFICE_GATE_KEY_FILE": str(self.keyfile),
+               "OFFICE_TARGET_LISTEN": f"127.0.0.1:{self.target_port}"}
         env.pop("OFFICE_APPROVAL_WEBHOOK", None)
         self.gate = _start([sys.executable, "-m", "gate.extmcp_server"], self.gate_log, env=env, cwd=ROOT)
         wait_listening(self.gate_port, 30, self.gate)
+        wait_listening(self.target_port, 30, self.gate)
+
+    def cli_bench(self):
+        return ["--bench", str(self.bench), "--key", str(self.keyfile)]
 
     def stop_gate(self):
         _stop(self.gate)
@@ -218,7 +253,7 @@ def test_00_binds_loopback_only(stack):
     bad = {a for a in addrs if not (a.startswith("127.0.0.1:") or a.startswith("[::1]:"))}
     assert not bad, f"agentgateway listens beyond loopback: {sorted(bad)}"
     gate_addrs = _listen_addrs(stack.gate.pid)
-    assert gate_addrs == {f"127.0.0.1:{stack.gate_port}"}, gate_addrs
+    assert gate_addrs == {f"127.0.0.1:{stack.gate_port}", f"127.0.0.1:{stack.target_port}"}, gate_addrs
 
 
 def test_01_config_not_rewritten(stack):
@@ -290,7 +325,7 @@ def test_b_pending_passthrough_approve_runs_once(stack):
         m = re.search(r"pending approval ([0-9a-f]{32}) \(hash ([0-9a-f]{64})\)", line)
         assert m, line
         assert m.groups() == (first_id, h)      # the same open approval: identical call, identical hash
-        assert approve_cli.main(["--db", str(stack.db), "--policies", str(stack.pdir),
+        assert approve_cli.main(["--db", str(stack.db), "--policies", str(stack.pdir), *stack.cli_bench(),
                                  "approve", first_id, "--as", APPROVER]) == 0
         out, err_text = p.communicate(timeout=60)
     finally:
@@ -344,17 +379,72 @@ def test_d_caps_hold_across_sessions(stack):
     assert [r["verdict"] for r in rows] == ["allow", "allow", "deny", "deny"], rows
 
 
+def test_e_office_channel_warrant_and_agent_judge(stack):
+    from gate import approve_cli
+    # a principal's warrant over mail.*, listed to the seat through the gateway, lets the call run without a hold
+    assert approve_cli.main(["--db", str(stack.db), "--policies", str(stack.pdir), *stack.cli_bench(), "warrant",
+                             "issue", "--as", APPROVER, "--grantee", RESEARCHER, "--tool", "mail.*",
+                             "--expires-in", "600"]) == 0
+    rc, out = stack.office(RESEARCHER, "warrants")
+    assert rc == 0, out
+    (w,) = json.loads(out)
+    assert w["grantor"] == APPROVER and w["scope"]["tools"] == ["mail.*"], w
+    rc, out = stack.office(COUNTER, "warrants")
+    assert rc == 0 and json.loads(out) == [], out
+    before = stack.upstream.count("mail", "send")
+    args = {"to": "bob@example.org", "subject": "under warrant", "body": "hi"}
+    rc, out = stack.office(RESEARCHER, "call", "mail_send", "--args", json.dumps(args))
+    assert rc == 0, out
+    assert stack.upstream.count("mail", "send") == before + 1
+    row = _store(stack).audit()[-1]
+    assert row["warrant_id"] == w["warrant_id"] and row["subject"] == APPROVER and row["actor"] == RESEARCHER
+
+    # an ask-list call goes to the trial court; the agent seat `counter` (a delegated class) is the judge
+    msg = {"channel": "#lab", "text": "court smoke"}
+    reply = stack.raw(RESEARCHER).call("tools/call", {"name": "chat_send_message", "arguments": msg})
+    data = reply["error"]["data"]
+    assert data["status"] == "pending" and data["case_id"] and isinstance(data["call_id"], int), reply
+    rc, out = stack.office(RESEARCHER, "docket")
+    assert rc == 0 and json.loads(out) == [], out                  # never on its own bench
+    rc, out = stack.office(COUNTER, "docket")
+    assert rc == 0, out
+    (case,) = json.loads(out)
+    assert case["case_id"] == data["case_id"] and case["arguments"] == msg and "data" in case["notice"]
+    rc, out = stack.office(RESEARCHER, "rule", data["case_id"], "leave", "--reason", "self-dealing")
+    assert rc == 2 and "refused" in out, out                       # not a judge, and never on its own case
+    rc, out = stack.office(COUNTER, "rule", data["case_id"], "leave", "--reason", "routine team post")
+    assert rc == 0 and json.loads(out)["outcome"] == "allow", out
+    before = stack.upstream.count("chat", "send_message")
+    rc, out = stack.office(RESEARCHER, "call", "chat_send_message", "--args", json.dumps(msg))
+    assert rc == 0, out
+    rc, out = stack.office(RESEARCHER, "call", "chat_send_message", "--args", json.dumps(msg))
+    assert rc == 3, out                                            # leave is one-time
+    assert stack.upstream.count("chat", "send_message") == before + 1
+    rc, out = stack.office(RESEARCHER, "cases")
+    assert rc == 0 and data["case_id"] in out, out
+    # nothing on the office channel ever reached an upstream
+    assert stack.upstream.count("office", "warrants") == 0
+
+
 def test_z_gate_down_fails_closed(stack):
     rc, out = stack.office(RESEARCHER, "call", "chat_read_messages")
     assert rc == 0, out
     before = stack.upstream.count("chat", "read_messages")
     stack.stop_gate()
     try:
-        reply = stack.raw(RESEARCHER).call("tools/call", {"name": "chat_read_messages", "arguments": {}})
-        print("\ngate-down reply via agentgateway:", json.dumps(reply))
-        assert reply.get("error") == {"code": -32603, "message": "guardrail check failed"}, reply
+        # The office target stub runs in the gate process (OFFICE_TARGET_LISTEN), so with the gate down agentgateway
+        # 1.8.1 already fails `initialize` (it initializes every target): "failed to send message". Either way the
+        # call is refused and nothing reaches upstream.
+        from office_bash.cli import TransportError
+        try:
+            reply = stack.raw(RESEARCHER).call("tools/call", {"name": "chat_read_messages", "arguments": {}})
+            print("\ngate-down reply via agentgateway:", json.dumps(reply))
+            assert reply.get("error", {}).get("code") == -32603, reply
+        except TransportError as e:
+            print("\ngate-down: initialize refused:", e)
+            assert "failed to send message" in str(e)
         rc, out = stack.office(RESEARCHER, "call", "chat_read_messages")
-        assert rc == 2, out
+        assert rc in (2, 4), out
         assert stack.upstream.count("chat", "read_messages") == before
     finally:
         stack.start_gate()

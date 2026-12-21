@@ -244,8 +244,17 @@ def test_extmcp_verdict_mapping(make_gate):
     assert ok.WhichOneof("result") == "pass"
     capped = _check(ext, gate, b'{"name":"create_payment","arguments":{"amount":1}}', services=("pay",))
     assert capped.error.code == ext.pb.AuthorizationError.UNKNOWN and capped.error.reason.startswith("cap ")
-    assert json.loads(capped.error.mcp_error) | {"request_hash": None} == {
-        "status": "denied", "gate_code": -32003, "request_hash": None, "cap_exceeded": True}
+    capped_data = json.loads(capped.error.mcp_error)
+    assert isinstance(capped_data.pop("call_id"), int)          # the audit row: what `office petition` cites
+    assert capped_data | {"request_hash": None} == {
+        "status": "denied", "gate_code": -32003, "request_hash": None, "cap_exceeded": True, "case_id": None}
+
+    # the reserved office target is answered by the gate itself, never passed upstream
+    mine = _check(ext, gate, b'{"name":"warrants","arguments":{}}', services=("office",))
+    assert mine.WhichOneof("result") == "error"
+    data = json.loads(mine.error.mcp_error)
+    assert data["status"] == "office" and data["ok"] is False and "bench" in data["error"]
+    assert _check(ext, gate, b'{"name":"warrants"}', services=("office",), actor=None).error.mcp_error
 
     assert _check(ext, gate, b"", method="tools/list").WhichOneof("result") == "pass"
     assert _check(ext, gate, b"", method="resources/read").WhichOneof("result") == "error"

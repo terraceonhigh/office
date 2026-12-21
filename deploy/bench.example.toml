@@ -1,0 +1,110 @@
+# Example bench (SPEC 3.7): who the gate knows, who may judge what, and how the docket runs.
+# Install as /etc/office/bench.toml on the gate host. Never mount it into a seat.
+#
+# Roles, as in any large organisation:
+# - Leadership, risk and legal write policy (the allow / ask / deny lists in policies/<seat>.toml) and the
+#   delegation-of-authority table below. The sovereign is any identity with role:principal or role:sysadmin; it
+#   issues warrants, overrules precedent and may act directly on any case.
+# - IT / the sysadmin is the court *registry*: it runs the gate, keeps this file (identities, tiers, SLAs),
+#   the docket and the audit. It is not a default justice. It sits only for its own domain (infra.provision,
+#   host.shell, security settings), through a justice tag on those targets like any other domain owner.
+# - Justices are domain owners, chosen by `justice:<target glob>`: finance for spend, the data owner or privacy
+#   office for customer data, engineering leads for code and production, the channel owner for comms.
+# - Agent seats sit as clerks: a brief and an advisory opinion, measured by `office-gate courts stats`. A class is
+#   delegated to agents (agents_bind) only by leadership's explicit choice here; the code never delegates by itself.
+
+[court]
+panel_size = 3                  # odd; appellate panels
+panel_require_human = true
+petition_judge_human = true     # a petition against a deny-list entry is heard by a human
+overturn_deny_human_only = true # and appealed to an all-human panel
+agent_precedent = false
+petition_min_reason = 40
+clerks = 1                      # advisory agent clerks per case
+
+# Authority tiers, lowest first. A timeout never allows: it stays pending, escalates one tier, or denies.
+[[tiers]]
+name = "lead"
+sla_s = 14400
+on_timeout = "escalate"
+
+[[tiers]]
+name = "director"
+sla_s = 86400
+on_timeout = "escalate"
+
+[[tiers]]
+name = "exec"
+sla_s = 172800
+on_timeout = "deny"
+
+# Request classes x magnitude -> the tier that may rule. First match wins; an unreadable magnitude takes the most
+# senior class it could be. Unmatched calls are class "default" (trial: lowest tier; appeal: the next one up).
+[[classes]]
+name = "spend-small"
+tools = ["pay.create_payment"]
+arg = "amount"
+max = 50
+trial_tier = "lead"
+appeal_tier = "director"
+
+[[classes]]
+name = "spend-large"
+tools = ["pay.create_payment"]
+arg = "amount"
+min = 50
+trial_tier = "director"
+appeal_tier = "exec"
+
+[[classes]]
+name = "team-chat"
+tools = ["chat.send_message"]
+trial_tier = "lead"
+appeal_tier = "director"
+agents_bind = false             # leadership may flip this after reviewing `courts stats`
+
+# Segregation of duties: besides the requester, its lineage, the call's subject and the seat's sponsor (always
+# excluded), these identities never sit on that seat's cases.
+[conflicts]
+researcher = ["team-lead"]
+
+[[identities]]
+id = "principal"
+kind = "human"
+tags = ["role:principal"]
+tier = "exec"
+
+[[identities]]
+id = "registry"                 # IT: runs the court, judges only its own domain
+kind = "human"
+tags = ["role:sysadmin", "justice:host", "justice:infra"]
+tier = "director"
+
+[[identities]]
+id = "finance-lead"
+kind = "human"
+tags = ["justice:pay"]
+tier = "director"
+
+[[identities]]
+id = "privacy-officer"
+kind = "human"
+tags = ["justice:mail", "justice:crm"]
+tier = "director"
+
+[[identities]]
+id = "team-lead"
+kind = "human"
+tags = ["justice:chat", "justice:mail"]
+tier = "lead"
+
+[[identities]]
+id = "comms-owner"
+kind = "human"
+tags = ["justice:chat"]
+tier = "lead"
+
+[[identities]]
+id = "clerk"                    # an agent seat: advisory opinions only unless a class sets agents_bind
+kind = "agent"
+tags = ["justice:*"]

@@ -20,7 +20,14 @@ Config (environment):
   OFFICE_GATE_DB            SQLite file for approvals + audit (required)
   OFFICE_POLICY_DIR         directory of <seat>.toml policies (required)
   OFFICE_GATE_LISTEN        default 127.0.0.1:9070; loopback or unix: only
-  OFFICE_APPROVAL_WEBHOOK   optional http(s) URL; new pending approvals are POSTed there
+  OFFICE_APPROVAL_WEBHOOK   optional http(s) URL; new pending approvals and new cases are POSTed there
+  OFFICE_BENCH_FILE         optional bench TOML (identities, court settings); with OFFICE_GATE_KEY_FILE turns on
+  OFFICE_GATE_KEY_FILE      warrants and courts (SPEC 3.7)
+  OFFICE_TARGET_LISTEN      optional loopback host:port; serves the `office` target stub at http://ADDR/mcp
+
+The reserved target `office` (court.SELF_TARGET) is the seat's own channel to the gate: warrants, cases, petition,
+appeal, docket, rule. The gate answers those itself and never passes them upstream; the answer rides the same
+verified error-data path as a pending verdict, with data.status = "office".
 """
 from __future__ import annotations
 
@@ -35,7 +42,9 @@ from pathlib import Path
 import grpc
 from google.protobuf import json_format
 
+from .bench import FileBench
 from .core import CallRequest, Gate, parse_call_params
+from .court import SELF_TARGET
 from .notify import webhook_notifier
 from .policy import DirPolicySource
 from .store import Store
@@ -52,6 +61,7 @@ log = logging.getLogger("gate.extmcp")
 
 PENDING_CODE = -32001
 DENIED_CODE = -32003
+OFFICE_CODE = -32010
 PASS_METHODS = ("initialize", "ping")
 
 
@@ -65,8 +75,9 @@ def _error(reason: str, data: dict):
     return pb.McpRequestResult(error=err)
 
 
-def _denied(reason: str, request_hash=None, *, cap: bool = False):
-    data = {"status": "denied", "gate_code": DENIED_CODE, "request_hash": request_hash}
+def _denied(reason: str, request_hash=None, *, cap: bool = False, call_id=None, case_id=None):
+    data = {"status": "denied", "gate_code": DENIED_CODE, "request_hash": request_hash, "call_id": call_id,
+            "case_id": case_id}
     if cap:
         data["cap_exceeded"] = True
     return _error(reason, data)
@@ -104,6 +115,9 @@ class ExtMcpService(pb_grpc.ExtMcpServicer):
             tool, arguments = parse_call_params(request.mcp_request)
         except (ValueError, UnicodeDecodeError, RecursionError) as e:
             return _denied(f"bad params: {type(e).__name__}")
+        if request.service_names[0] == SELF_TARGET:      # answered here, never forwarded
+            out = self.gate.selfservice(_meta_str(meta, "actor"), tool, arguments)
+            return _error("office", {"status": "office", "gate_code": OFFICE_CODE, **out})
         req = CallRequest(actor=_meta_str(meta, "actor"), subject=_meta_str(meta, "subject"),
                           target=request.service_names[0], tool=tool, arguments=arguments,
                           session_id=_meta_str(meta, "session"), exposed_name=_meta_str(meta, "exposed_name"))
@@ -112,11 +126,12 @@ class ExtMcpService(pb_grpc.ExtMcpServicer):
             return pb.McpRequestResult(**{"pass": pb.Pass()})
         if d.verdict == "pending":
             row = self.gate.store.approval(d.approval_id) if d.approval_id else None
-            return _error("approval pending",
+            return _error(d.reason,
                           {"status": "pending", "gate_code": PENDING_CODE, "approval_id": d.approval_id,
-                           "request_hash": d.request_hash, "expires_at": row["expires_at"] if row else None})
+                           "request_hash": d.request_hash, "expires_at": row["expires_at"] if row else None,
+                           "call_id": d.audit_id, "case_id": d.case_id})
         cap = d.reason.startswith("cap ") and d.reason.endswith(" exceeded")
-        return _denied(d.reason, d.request_hash, cap=cap)
+        return _denied(d.reason, d.request_hash, cap=cap, call_id=d.audit_id, case_id=d.case_id)
 
 
 def _check_listen(addr: str) -> str:
@@ -135,13 +150,22 @@ def serve(block: bool = True):
     if not db or not pdir:
         raise SystemExit("OFFICE_GATE_DB and OFFICE_POLICY_DIR are required")
     addr = _check_listen(os.environ.get("OFFICE_GATE_LISTEN", "127.0.0.1:9070"))
-    gate = Gate(DirPolicySource(Path(pdir)), Store(Path(db)), notify=webhook_notifier())
+    bf, kf = os.environ.get("OFFICE_BENCH_FILE"), os.environ.get("OFFICE_GATE_KEY_FILE")
+    if bool(bf) != bool(kf):
+        raise SystemExit("OFFICE_BENCH_FILE and OFFICE_GATE_KEY_FILE go together")
+    gate = Gate(DirPolicySource(Path(pdir)), Store(Path(db)), notify=webhook_notifier(),
+                bench=FileBench(bf, kf) if bf else None)
     server = grpc.server(futures.ThreadPoolExecutor(max_workers=8))
     pb_grpc.add_ExtMcpServicer_to_server(ExtMcpService(gate), server)
     if server.add_insecure_port(addr) == 0 and not addr.startswith("unix:"):
         raise SystemExit(f"cannot bind {addr}")
     server.start()
     log.info("office gate ExtMcp listening on %s", addr)
+    target = os.environ.get("OFFICE_TARGET_LISTEN")
+    if target:
+        from .office_target import serve_http
+        serve_http(target)
+        log.info("office target stub on http://%s/mcp", target)
     if block:
         server.wait_for_termination()
     return server

@@ -6,6 +6,14 @@
     office context cut --at MESSAGE_ID [--note TEXT]
     office context reset [--note TEXT]
     office context compact [--note TEXT]
+    office warrants | office cases                       your live warrants; your cases before the court
+    office petition CALL_ID --text REASON                 ask the court to lift an appealable deny for that call
+    office appeal CASE_ID --text REASON                   one appeal per case, to the appellate panel
+    office docket                                         (a seat that sits as justice or clerk) cases to rule on
+    office rule CASE_ID deny|leave|precedent [--outcome allow|deny] [--vary A,B] --reason TEXT
+
+The court commands go to the gateway's reserved `office` target, which the gate answers itself (SPEC 3.7). They
+print the gate's JSON answer; exit 0 done, 2 refused, 4 gateway unreachable or bad response.
 
 `office context` is local (no gateway): it reads the current harness session and records a request in the seat
 folder, which the runner applies after the current harness turn ends (runner/context.py). Exit 0 recorded or
@@ -310,9 +318,26 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--note", default="", help="a note to yourself, shown after the change (context, not a task)")
         p.add_argument("--seat-root", default=None, help=argparse.SUPPRESS)
     xl.add_argument("--seat-root", default=None, help=argparse.SUPPRESS)
+    sub.add_parser("warrants", help="your live warrants (standing approvals)")
+    sub.add_parser("cases", help="your cases before the court")
+    sub.add_parser("docket", help="cases you sit on as a justice or clerk")
+    pt = sub.add_parser("petition", help="petition the court against an appealable deny")
+    pt.add_argument("call_id", type=int)
+    pt.add_argument("--text", required=True, help="the reason (required, stored as data)")
+    apl = sub.add_parser("appeal", help="appeal a court's refusal to the appellate panel (once)")
+    apl.add_argument("case_id")
+    apl.add_argument("--text", required=True)
+    rl = sub.add_parser("rule", help="rule or give an advisory opinion on a case on your docket")
+    rl.add_argument("case_id")
+    rl.add_argument("verb", choices=("deny", "leave", "precedent"))
+    rl.add_argument("--outcome", choices=("allow", "deny"))
+    rl.add_argument("--vary", default="")
+    rl.add_argument("--reason", default="")
     a = ap.parse_args(argv)
     if a.cmd == "context":
         return _context(a)
+    if a.cmd in COURT_CMDS:
+        return _court(a)
 
     arguments: dict = {}
     if a.cmd == "call":
@@ -340,6 +365,55 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:  # noqa: BLE001 - a crash must read as exit 4 (bad response), never 1 (tool error)
         _err(f"office: {type(exc).__name__}: {exc}")
         return EXIT_TRANSPORT
+
+
+COURT_CMDS = ("warrants", "cases", "docket", "petition", "appeal", "rule")
+
+
+def court_args(a) -> dict:
+    if a.cmd == "petition":
+        return {"call_id": a.call_id, "text": a.text}
+    if a.cmd == "appeal":
+        return {"case_id": a.case_id, "text": a.text}
+    if a.cmd == "rule":
+        out = {"case_id": a.case_id, "verb": a.verb, "reason": a.reason}
+        if a.outcome:
+            out["outcome"] = a.outcome
+        vary = [x.strip() for x in a.vary.split(",") if x.strip()]
+        if vary:
+            out["vary"] = vary
+        return out
+    return {}
+
+
+def court_reply(reply) -> int:
+    """Read the gate's answer on the office channel: error.data = {status: "office", ok, result | error}."""
+    err = reply.get("error") if isinstance(reply, dict) else None
+    data = err.get("data") if isinstance(err, dict) and isinstance(err.get("data"), dict) else None
+    if data is None or data.get("status") != "office":
+        if isinstance(err, dict):
+            _err(f"office: refused: {err.get('message')}")
+            return EXIT_DENIED
+        _err("office: the gateway answered without the gate (is the office target configured?)")
+        return EXIT_TRANSPORT
+    if not data.get("ok"):
+        _err(f"office: refused: {data.get('error')}")
+        return EXIT_DENIED
+    print(json.dumps(data.get("result"), ensure_ascii=False, indent=1))
+    return EXIT_OK
+
+
+def _court(a) -> int:
+    try:
+        gw = Gateway(os.environ.get("OFFICE_GATEWAY_URL") or DEFAULT_URL, _read_jwt(), time.monotonic() + GRACE_S)
+        reply = gw.call("tools/call", {"name": f"office_{a.cmd}", "arguments": court_args(a)})
+    except TransportError as exc:
+        _err(f"office: {exc}")
+        return EXIT_TRANSPORT
+    except Exception as exc:  # noqa: BLE001
+        _err(f"office: {type(exc).__name__}: {exc}")
+        return EXIT_TRANSPORT
+    return court_reply(reply)
 
 
 def _context(a) -> int:
