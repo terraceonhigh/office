@@ -10,61 +10,48 @@
 #   host.shell, security settings), through a justice tag on those targets like any other domain owner.
 # - Justices are domain owners, chosen by `justice:<target glob>`: finance for spend, the data owner or privacy
 #   office for customer data, engineering leads for code and production, the channel owner for comms.
-# - Agent seats sit as clerks: a brief and an advisory opinion, measured by `office-gate courts stats`. A class is
-#   delegated to agents (agents_bind) only by leadership's explicit choice here; the code never delegates by itself.
+# - Agent seats sit as clerks (opt-in, `clerks > 0`): a brief and an advisory opinion, measured by
+#   `office-gate courts stats`. A class is delegated to agents (agents_bind) only by leadership's explicit choice
+#   here; the code never delegates by itself.
 
+# ---- the core court (this file as shipped) -----------------------------------------------------------------------
+# One judge per case: a justice for the call's target, else a principal acting alone. Verbs deny / leave / precedent;
+# seats may petition appealable deny entries with a reason. The org-scale features below are off.
 [court]
-panel_size = 3                  # odd; appellate panels
-panel_require_human = true
-petition_judge_human = true     # a petition against a deny-list entry is heard by a human
-overturn_deny_human_only = true # and appealed to an all-human panel
-agent_precedent = false
 petition_min_reason = 40
-clerks = 1                      # advisory agent clerks per case
+max_open_per_seat = 20
 
-# Authority tiers, lowest first. A timeout never allows: it stays pending, escalates one tier, or denies.
-[[tiers]]
-name = "lead"
-sla_s = 14400
-on_timeout = "escalate"
+# ---- org-scale features: OFF by default, switched on purely here ---------------------------------------------------
+# Appellate panels, advisory agent clerks, reports:
+#   panel_size = 3                  # 0 = no appeals (default); else odd
+#   panel_require_human = true
+#   overturn_deny_human_only = true # an appeal on a deny-list entry goes to an all-human panel
+#   clerks = 1                      # advisory agent clerks per case (default 0)
+#   reports = true                  # office-gate courts stats / precedent export
+#
+# Authority tiers (lowest first) with docket SLAs; a timeout never allows:
+#   [[tiers]]
+#   name = "lead"
+#   sla_s = 14400
+#   on_timeout = "escalate"         # pending | escalate | deny
+#   [[tiers]]
+#   name = "director"
+#   sla_s = 86400
+#   on_timeout = "deny"
+#
+# Request classes x magnitude -> the tier that may rule (first match wins; an unreadable magnitude takes the most
+# senior class it could be):
+#   [[classes]]
+#   name = "spend-large"
+#   tools = ["pay.create_payment"]
+#   arg = "amount"
+#   min = 50
+#   trial_#   appeal_#   agents_bind = false             # leadership may delegate a class to agents after reviewing `courts stats`
+#
+# Identities then carry `tier = "lead"` and so on.
 
-[[tiers]]
-name = "director"
-sla_s = 86400
-on_timeout = "escalate"
-
-[[tiers]]
-name = "exec"
-sla_s = 172800
-on_timeout = "deny"
-
-# Request classes x magnitude -> the tier that may rule. First match wins; an unreadable magnitude takes the most
-# senior class it could be. Unmatched calls are class "default" (trial: lowest tier; appeal: the next one up).
-[[classes]]
-name = "spend-small"
-tools = ["pay.create_payment"]
-arg = "amount"
-max = 50
-trial_tier = "lead"
-appeal_tier = "director"
-
-[[classes]]
-name = "spend-large"
-tools = ["pay.create_payment"]
-arg = "amount"
-min = 50
-trial_tier = "director"
-appeal_tier = "exec"
-
-[[classes]]
-name = "team-chat"
-tools = ["chat.send_message"]
-trial_tier = "lead"
-appeal_tier = "director"
-agents_bind = false             # leadership may flip this after reviewing `courts stats`
-
-# Segregation of duties: besides the requester, its lineage, the call's subject and the seat's sponsor (always
-# excluded), these identities never sit on that seat's cases.
+# Segregation of duties (always on): besides the requester, its lineage, the call's subject and the seat's sponsor,
+# these identities never sit on that seat's cases.
 [conflicts]
 researcher = ["team-lead"]
 
@@ -72,39 +59,33 @@ researcher = ["team-lead"]
 id = "principal"
 kind = "human"
 tags = ["role:principal"]
-tier = "exec"
 
 [[identities]]
 id = "registry"                 # IT: runs the court, judges only its own domain
 kind = "human"
 tags = ["role:sysadmin", "justice:host", "justice:infra"]
-tier = "director"
 
 [[identities]]
 id = "finance-lead"
 kind = "human"
 tags = ["justice:pay"]
-tier = "director"
 
 [[identities]]
 id = "privacy-officer"
 kind = "human"
 tags = ["justice:mail", "justice:crm"]
-tier = "director"
 
 [[identities]]
 id = "team-lead"
 kind = "human"
 tags = ["justice:chat", "justice:mail"]
-tier = "lead"
 
 [[identities]]
 id = "comms-owner"
 kind = "human"
 tags = ["justice:chat"]
-tier = "lead"
 
 [[identities]]
-id = "clerk"                    # an agent seat: advisory opinions only unless a class sets agents_bind
+id = "clerk"                    # an agent seat: sits only as an advisory clerk, and only when clerks > 0
 kind = "agent"
 tags = ["justice:*"]

@@ -7,14 +7,16 @@ courts and warrants as unavailable: no warrant matches, no case is opened, gated
     [court]
     trial_ttl_s = 86400               # a trial judge has this long to rule (also bounded by the approval's expiry)
     appeal_ttl_s = 259200             # an appellate panel has this long
-    panel_size = 3                    # odd
+    panel_size = 0                    # 0: no appellate court (default); else odd
     panel_require_human = true        # at least one human on every appellate panel
     overturn_deny_human_only = true   # a panel that could overturn a deny is humans only
     petition_judge_human = true       # the trial judge on a petition against a deny is a human
     agent_precedent = false           # may an agent judge's ruling set a shape precedent?
     petition_min_reason = 40          # characters; a petition needs a reason
     text_max = 4000
-    clerks = 1                        # advisory agent clerks drawn per case
+    clerks = 0                        # advisory agent clerks drawn per case (default none)
+    principal_fallback = true         # no eligible justice: a principal judges alone (the default court)
+    reports = false                   # office-gate courts stats / precedent export
     max_open_per_seat = 20            # open cases per seat; past it, new asks and petitions are refused
 
     [[identities]]
@@ -48,9 +50,13 @@ _IDENT = {"id", "kind", "tags", "lineage", "tier"}
 _TIER = {"name", "sla_s", "on_timeout"}
 _CLASS = {"name", "tools", "arg", "min", "max", "values", "trial_tier", "appeal_tier", "agents_bind"}
 ON_TIMEOUT = ("pending", "escalate", "deny")
-COURT_DEFAULTS = {"trial_ttl_s": 86400.0, "appeal_ttl_s": 259200.0, "panel_size": 3, "panel_require_human": True,
+# The default is the core court: one judge (a justice for the domain, else a principal acting alone), the three
+# verbs, petitions against appealable denies. Org-scale features are off until configured: appellate panels
+# (panel_size > 0), advisory agent clerks (clerks > 0), reports (stats, export), tiers/classes/SLAs ([[tiers]]).
+COURT_DEFAULTS = {"trial_ttl_s": 86400.0, "appeal_ttl_s": 259200.0, "panel_size": 0, "panel_require_human": True,
                   "overturn_deny_human_only": True, "petition_judge_human": True, "agent_precedent": False,
-                  "petition_min_reason": 40, "text_max": 4000, "clerks": 1, "max_open_per_seat": 20}
+                  "petition_min_reason": 40, "text_max": 4000, "clerks": 0, "max_open_per_seat": 20,
+                  "principal_fallback": True, "reports": False}
 KEY_MIN_BYTES = 32
 
 
@@ -103,8 +109,8 @@ class Bench:
             elif not isinstance(v, bool):
                 raise BenchError(f"bench.court.{k}: must be a boolean")
             c[k] = v
-        if c["panel_size"] < 1 or c["panel_size"] % 2 == 0:
-            raise BenchError("bench.court.panel_size: must be odd and >= 1")
+        if c["panel_size"] != 0 and c["panel_size"] % 2 == 0:
+            raise BenchError("bench.court.panel_size: 0 (no appeals) or odd")
         if not 1 <= c["text_max"] <= 100000 or c["petition_min_reason"] > c["text_max"]:
             raise BenchError("bench.court: text_max must be 1..100000 and >= petition_min_reason")
         self.court = c

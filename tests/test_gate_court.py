@@ -9,7 +9,8 @@ from conftest import BASE_POLICY, call
 
 KEY = b"k" * 32
 BENCH = {
-    "court": {"panel_size": 3, "petition_min_reason": 20, "max_open_per_seat": 200},
+    "court": {"panel_size": 3, "petition_min_reason": 20, "max_open_per_seat": 200, "clerks": 1, "reports": True,
+              "principal_fallback": False},
     "identities": [
         {"id": "principal", "kind": "human", "tags": ["role:principal", "justice:*"]},
         {"id": "hana", "kind": "human", "tags": ["justice:*"]},
@@ -390,7 +391,7 @@ def test_agent_justices_only_advise_unless_the_class_is_delegated(court):
 
 
 TIERED = {
-    "court": {"panel_size": 1, "clerks": 0, "max_open_per_seat": 200},
+    "court": {"panel_size": 1, "clerks": 0, "max_open_per_seat": 200, "principal_fallback": False},
     "tiers": [{"name": "lead", "sla_s": 100, "on_timeout": "escalate"},
               {"name": "director", "sla_s": 100, "on_timeout": "deny"},
               {"name": "exec", "sla_s": 100, "on_timeout": "pending"}],
@@ -481,7 +482,8 @@ def test_trial_deadline_expires_and_grants_nothing(court, clock):
 
 
 def test_no_eligible_judge_stays_pending(court):
-    bench = {"identities": [{"id": "principal", "kind": "human", "tags": ["role:principal"]}]}
+    bench = {"identities": [{"id": "principal", "kind": "human", "tags": ["role:principal"]}],
+             "court": {"principal_fallback": False}}
     gate, store, _ = court(bench=bench)
     d = gate.decide(call())
     assert d.verdict == "pending" and store.rows("cases", "case_id=?", (d.case_id,))[0]["status"] == "no_bench"
@@ -705,8 +707,7 @@ def test_example_bench_loads_and_it_is_registry_not_a_default_justice():
     b = load_bench(Path(__file__).resolve().parent.parent / "deploy" / "bench.example.toml")
     assert sorted(j.id for j in b.justices("pay")) == ["clerk", "finance-lead"]
     assert "registry" not in [j.id for j in b.justices("chat")] and "registry" in [j.id for j in b.justices("host")]
-    assert b.classify("pay", "create_payment", {"amount": 10})["name"] == "spend-small"
-    assert b.classify("pay", "create_payment", {})["trial_tier"] == "director"       # unreadable: senior class
+    assert b.court["panel_size"] == 0 and b.court["clerks"] == 0 and not b.court["reports"] and b.tiers == []
 
 
 def test_office_gate_cli_court_commands(tmp_path, capsys):
@@ -723,7 +724,7 @@ def test_office_gate_cli_court_commands(tmp_path, capsys):
     pdir.mkdir()
     shutil.copy(root / "deploy" / "policies" / "researcher.toml", pdir)
     bench = tmp_path / "bench.toml"
-    bench.write_text('[[identities]]\nid = "boss"\nkind = "human"\ntags = ["role:principal", "justice:*"]\n'
+    bench.write_text('[court]\nreports = true\n[[identities]]\nid = "boss"\nkind = "human"\ntags = ["role:principal", "justice:*"]\n'
                      '[[identities]]\nid = "ann"\nkind = "human"\ntags = ["justice:*"]\n')
     key = tmp_path / "gate.key"
     key.write_bytes(os.urandom(32).hex().encode())
@@ -789,3 +790,27 @@ def test_open_cases_per_seat_are_capped(court):
     p = gate.decide(call(tool="delete_message", arguments={"id": 1}))
     with pytest.raises(ValueError, match="docket full"):
         gate.petition(p.audit_id, "researcher", "a long enough reason for the court to read")
+
+
+def test_default_bench_is_the_core_court(court):
+    """No [court] table: one judge (a principal acting alone when no justice is tagged), the three verbs and
+    petitions; no appeals, no clerks, no reports."""
+    bench = {"identities": [{"id": "principal", "kind": "human", "tags": ["role:principal"]},
+                            {"id": "clerk", "kind": "agent", "tags": ["justice:*"]},
+                            {"id": "comms", "kind": "human", "tags": ["justice:mail"]}]}
+    gate, store, _ = court(bench=bench)
+    d = gate.decide(call())
+    c = store.rows("cases", "case_id=?", (d.case_id,))[0]
+    assert trial_judge(store, d.case_id) == "principal" and json.loads(c["clerks_json"]) == []
+    m = gate.decide(call(tool="send", target="mail", arguments={"to": "a@example.org"}))
+    assert trial_judge(store, m.case_id) == "comms"                 # routed to the domain owner
+    gate.rule(d.case_id, "principal", "deny", reason="no")
+    with pytest.raises(ValueError, match="appeals are not configured"):
+        gate.appeal(d.case_id, "researcher", "a reason long enough to be considered by a court")
+    for f in (gate.stats, gate.export_precedent):
+        with pytest.raises(ValueError, match="reports are off"):
+            f()
+    p = gate.decide(call(tool="delete_message", arguments={"id": 9}))
+    case = gate.petition(p.audit_id, "researcher", "an obsolete notice of mine that should go now")
+    gate.rule(case["case_id"], json.loads(case["bench_json"])[0], "leave")
+    assert gate.decide(call(tool="delete_message", arguments={"id": 9})).verdict == "allow"

@@ -5,7 +5,7 @@ Status: spec, 21 Dec 2026. Source of scope: `docs/V1-SCOPE.md` (what we build) a
 assumed and not verified; everything else was checked against upstream source or docs on 21 Dec 2026.
 
 The tests in `tests/` encode the invariants in section 7 and the runner and keyproxy rules in sections
-9 and 10. All of them pass (551 on 21 Dec 2026). A component is done when its pytest command (section 8)
+9 and 10. All of them pass (633 on 21 Dec 2026; 11 opt-in live tests skipped by default). A component is done when its pytest command (section 8)
 passes.
 
 ## 0. What was verified
@@ -361,7 +361,7 @@ pending_ttl_s = 86400                # how long an unanswered request stays open
 [[tools]]
 target = "chat"
 name = "send_message"
-mode = "gate"                        # "allow" | "gate" | "deny"; a tool with no entry is denied
+mode = "gate"                        # "allow" | "gate" (alias "ask") | "deny"; a tool with no entry is denied
   [tools.args.channel]
   allow = ["#lab", "#ops"]           # value must equal one of these
   [tools.args.text]
@@ -412,6 +412,10 @@ window_s = 3600
 
 - If an argument has a constraint and is missing while `required` is true: deny. A string or number that doesn't match: deny.
 - `strict_args = true` on a tool denies argument keys that have no constraint.
+- `mode = "ask"` is an alias of `"gate"` (the allow / ask / deny lists of section 3.7). `appealable = true` is valid
+  only on a deny entry: with a bench (3.7) the seat may petition a court against it. A deny entry without it, and an
+  unlisted tool, is absolute.
+- The target name `office` is reserved for the seat's channel to the gate (3.7); a policy that names it is invalid.
 - A `sum_arg` value that is missing or not a number, on a call the cap covers: deny.
 - `tools.args.*` constraints and caps apply to `allow` and `gate` mode alike.
 - A seat **can't edit its own policy**: the policy directory is not mounted in any seat (section 6).
@@ -507,6 +511,8 @@ belong to the host.
   | deny | `AuthorizationError{code: UNKNOWN, reason, mcp_error: {"status": "denied", "gate_code": -32003, "request_hash"}}` |
   | pending | `AuthorizationError{code: UNKNOWN, reason: "approval pending", mcp_error: {"status": "pending", "gate_code": -32001, "approval_id", "request_hash", "expires_at"}}` |
   | cap exceeded | as deny, plus `"cap_exceeded": true` |
+  | (any) | deny and pending data also carry `call_id` (the audit row id, which `office petition` cites) and `case_id` (3.7) |
+  | `office` target | `AuthorizationError{code: UNKNOWN, reason: "office", mcp_error: {"status": "office", "gate_code": -32010, "ok", "result" or "error"}}`, answered by the gate, never forwarded |
 
   The code is always `UNKNOWN` because that is the only code agentgateway v1.8.1 returns as a JSON-RPC error with
   `mcp_error` as its `data` (section 0.1); the others become a plain `isError` tool result and lose the data. The
@@ -518,6 +524,124 @@ belong to the host.
   - `gate/approve_cli.py`: `office-gate list|show|approve|reject` on the gate host.
   - `notify` = POST JSON to `OFFICE_APPROVAL_WEBHOOK`, with a 5 s timeout. The body is the approval row plus `exposed_name`. Chat adapters consume it.
   - Approving from chat means the adapter calls the approver CLI or a localhost HTTP endpoint with an approver token. No seat network can reach that endpoint.
+
+### 3.7 Warrants and courts (`gate/bench.py`, `gate/court.py`; stdlib)
+
+Optional: `Gate(..., bench=FileBench(bench_file, key_file))` (env `OFFICE_BENCH_FILE` + `OFFICE_GATE_KEY_FILE` for the
+adapter; `--bench`/`--key` for the CLI). Without a bench nothing below applies and 3.2 is unchanged. With one, ask-list
+(`gate`) and appealable deny-list calls take the court path; allow-list calls never read the bench. An unreadable
+bench file or key, or an unreadable warrant table, makes those calls deny `fail-closed: <Exc>`.
+
+**Defaults.** The default bench is the core court:
+- one trial judge: an eligible justice, else (`principal_fallback`, default on) a principal acting alone;
+- the three verbs;
+- petitions.
+
+Off until configured:
+- appeals (`panel_size`, default 0: `appeal` is refused);
+- clerks (`clerks`, default 0);
+- reports (`reports`, default false: `stats` and `export` are refused);
+- tiers, classes and SLAs (none by default: every case has the court's `trial_ttl_s`, and a timeout leaves it
+  pending).
+
+**Bench file** (TOML, re-read on every use; example `deploy/bench.example.toml`):
+- `[court]`: `trial_ttl_s`, `appeal_ttl_s` (used when a tier has no `sla_s`), `panel_size` (0 or odd), `panel_require_human`,
+  `petition_judge_human`, `overturn_deny_human_only`, `agent_precedent`, `petition_min_reason`, `text_max`, `clerks`,
+  `max_open_per_seat`, `principal_fallback`, `reports`.
+- `[[identities]]`: `id`, `kind` (human | agent; an agent's id is its seat id), `tags` (`role:principal`,
+  `role:sysadmin`, `justice:<target glob>`), `lineage` (default the id; the operator's claim [A]), `tier`. An agent
+  can't hold a role.
+- `[[tiers]]` (lowest first): `name`, `sla_s`, `on_timeout` = pending | escalate | deny.
+- `[[classes]]` (first match wins): `name`, `tools` (globs), optional `arg` with `min`/`max` or `values`,
+  `trial_tier`, `appeal_tier`, `agents_bind`. An unreadable magnitude takes the most senior class the call could be
+  in, with `agents_bind` off. Unmatched calls fall in class `default` (trial: lowest tier; appeal: the next one).
+- `[conflicts]`: `seat = [identity ids]` that never sit on that seat's cases.
+- The key file: regular, not a link, owned by the gate user, mode 0600 or stricter, at least 32 bytes.
+
+**Warrants** (`warrants` table; `Gate.issue_warrant / revoke_warrant / warrants`):
+- Body `{v, warrant_id, grantor, grantee, scope: {tools, args, strict_args}, caps: {count_max, window_s} | null,
+  not_before, expires_at, revocable, policy_version, issued_at, note}`, stored as canonical JSON with its sha256 and
+  `HMAC-SHA256(key, body)`. Every field used at match time comes from the verified body, never the row.
+- Issue: the grantor must be a principal or sysadmin in the bench and not the grantee; the grantee must have a
+  policy; the scope must cover at least one of its ask-list tools and never `office`; argument constraints are
+  validated by the policy's own `_arg_rule`. An irrevocable warrant needs an expiry, and only a sysadmin can revoke
+  it.
+- Match (ask-list tools only), for live warrants whose signature, hash, grantee and `policy_version` check out and
+  that are inside `not_before`/`expires_at`:
+  - the tool must match a glob, and constrained arguments must pass the policy checks: **in**;
+  - a glob miss, a clear constraint failure, or an unlisted argument under `strict_args`: **out**;
+  - a required constrained argument missing, or a value the constraint can't be evaluated on: **ambiguous**.
+
+  The first warrant (by issue time) that is in and within its own cap allows the call. The audit row carries
+  `warrant_id` and `warrant_hash`, `subject` = grantor and `approver` = grantor. An ambiguous match opens a
+  `warrant` case.
+- Revocation is one transaction and also overrules every precedent bound to the warrant.
+
+**Decision order** for a court-path call, inside the 3.2 transaction (after caps, which still apply):
+1. An approved, unexpired approval for `(h, v)`, i.e. one-time leave, is consumed: allow.
+2. A live deny-shape precedent: deny (forbid wins).
+3. A warrant that is in: allow.
+4. A live allow-shape precedent: allow.
+5. An open appeal for `(h, v)`: pending. A decided court refusal for `(h, v)`: deny, citing the case. Neither re-rolls
+   the judge.
+6. An appealable deny entry: deny `deny entry (appealable): ...`.
+7. Ask: an open pending stays pending. Otherwise, while the seat has fewer than `max_open_per_seat` open cases, a new
+   pending approval and a trial case (`ask`, or `warrant` if a warrant was ambiguous) are opened; the reason stays
+   `approval pending`. Past the limit: deny `docket full`.
+
+**Precedent** (`precedents` table): a signed body `{precedent_id, actor, subject, target, tool, policy_version,
+warrant_id, warrant_hash, shape: {keys, pinned, varied}, outcome, binding, case_id, created_at, created_by}`.
+- It matches when the seat, subject, tool and policy version are the same; the argument key set is identical; every
+  pinned value is canonically equal; and every varied argument has the same JSON type.
+- A warrant-bound precedent also needs that warrant live with the same body hash, and the call not out of its
+  scope.
+- Order: binding before trial; at equal standing, deny before allow; then the newest.
+- A bad signature is ignored. Overrule needs a principal or sysadmin.
+
+**Cases** (`cases`; votes, opinions, filings and rulings in the append-only `court_events`, each also a JSON line):
+- `kind` is ask, petition or warrant; `stage` is trial (one binding judge) or appeal (a panel of `panel_size`).
+- Bench draw (`secrets`):
+  - justices for the target, holding at least the class's tier;
+  - human, or an agent if `agents_bind` (never for a petition when its human-only flag is on);
+  - on appeal, at least one human if `panel_require_human`;
+  - excluding the requester, its lineage, the call's subject, the seat's sponsor, `[conflicts]`, and on appeal the
+    trial bench and its lineages.
+
+  Remaining agent justices become `clerks` (advisory). With too few eligible justices the case is `no_bench` and
+  nothing is granted.
+- Verbs: `deny`, `leave` (approves exactly `(h, v)` once), `precedent` with `outcome` and `vary`.
+  - A trial precedent from an agent judge needs `agent_precedent`.
+  - A trial court can't set an allow precedent on a petition.
+- Appeals:
+  - A panel decides once every member has voted. Leave and allow precedents count as allow. An allow precedent needs
+    its own majority, with the intersection of its voters' `vary` sets; else leave. Without an allow majority: deny,
+    or a deny precedent if that has its own majority.
+  - Panel rulings are binding precedent and final.
+  - One appeal per side per `(h, v)`. The seat appeals a refusal (with a reason). A principal appeals a grant, which
+    withdraws the unconsumed leave and ends that trial's precedent while the appeal runs.
+- Sovereign: `Gate.sovereign(case, principal, verb, ...)` rules directly on any non-void case, binding, and ends any
+  precedent the old ruling set.
+- Petition: `office petition CALL_ID` is valid only for the seat's own audit row denied as an appealable entry under
+  the current policy version, once per `(h, v)`. It needs a reason of at least `petition_min_reason` characters.
+  Control characters are stripped from every text, and it is kept as data.
+- SLA: an open case past its deadline expires, and the tier's `on_timeout` applies:
+  - `pending`: nothing more happens (a principal can still decide the request);
+  - `deny`: decided deny;
+  - `escalate`: a new case at the next tier.
+
+  None of them ever allows.
+- `office-gate approve/reject` on a court-held request: only its trial judge or a principal, and only with the bench
+  configured.
+- A ruling whose seat policy changed since the call voids the case.
+
+**The seat's channel:** gateway target `office` (stub upstream `gate/office_target.py`, served by the gate on
+`OFFICE_TARGET_LISTEN`, loopback). `Gate.selfservice(actor, tool, args)` answers `warrants`, `cases`, `petition`,
+`appeal`, `docket`, `rule`. The actor is the gateway's `jwt.sub`, unknown arguments are refused, and agent judges and
+clerks rule only this way (the host CLI's `--as` accepts humans only).
+
+**Reports, never applied:** `office-gate courts stats` (per class: advisory opinions that matched an all-human
+bench's ruling) and `office-gate precedent export` (live allow precedents and tools allowed at least N times, as
+candidate policy entries: ask to allow, appealable deny to ask).
 
 ## 4. deploy
 
@@ -569,7 +693,7 @@ belong to the host.
   - `mcp.targets`;
   - an OTel endpoint: `config.tracing.otlpEndpoint` (schema/config.md, verified at integration).
 - **`deploy/check_config.py`** (stdlib; `deploy/__init__.py` makes it importable):
-  - `cel_rules(policies: dict[str, Policy]) -> list[str]` renders the rule list above: tools with mode allow or gate, sorted, one rule per (seat, target).
+  - `cel_rules(policies: dict[str, Policy]) -> list[str]` renders the rule list above: tools with mode allow or gate, plus appealable deny entries (a court can lift one, so the gateway must route it; the gate refuses it until then), sorted, one rule per (seat, target). The reserved `office` target needs no rule: the gate answers it before the rules run.
   - `check(config: dict, policies: dict[str, Policy]) -> list[str]` returns problems, an empty list if none. It checks that:
     - `jwtAuth` is present;
     - the `mcpAuthorization.rules` set equals `cel_rules(policies)`, so a forbidden tool can't be allowed;
@@ -678,7 +802,21 @@ codex exec -m $OFFICE_MODEL -s read-only
     - Detach is `nohup … &`.
     - The cwd starts in the seat folder; a `cwd` outside it is rejected before anything runs.
     - Every command is logged.
-12. **Walls are the boundary.** In-seat measures (cwd, env filter) are conveniences. The boundary is:
+13. **Warrants are signed and narrow** (3.7). A warrant is issued only by a known principal and never to itself. It
+    covers only ask-list tools, so it can't reach allow or deny entries, and caps still apply. A tampered body, hash,
+    signature or grantee never matches. Expiry and revocation take effect at once, and a policy change voids it.
+14. **Courts never widen past the policy.** Absolute deny entries and unlisted tools are never heard. Only a panel or
+    the sovereign can set a precedent that lifts an appealable deny. Leave is one-time and bound to the exact hash.
+    Precedent binds to seat, subject, tool, policy version and an exact argument shape.
+15. **Forbid wins; no re-roll.** A standing refusal beats warrants and equal allow precedents. A refused request stays
+    refused, a request on appeal stays pending, and one appeal per side per request.
+16. **Bench integrity.** The requester, its lineage, subject, sponsor and conflicts never sit. Binding votes need a
+    human holding the tier unless leadership delegates the class. Too few eligible justices means no bench, and
+    nothing is granted.
+17. **Timeouts never allow.** SLA expiry stays pending, escalates or denies.
+18. **The office channel is the gate's.** Calls to `office` are answered by the gate (actor = `jwt.sub`) and never
+    forwarded. Agent judges rule only through it.
+19. **Walls are the boundary.** In-seat measures (cwd, env filter) are conveniences. The boundary is:
     - the container: one mount the seat user can write, a read-only root, no capabilities for the seat user
       (only the root runner holds a few), an internal network;
     - the egress allow-list;
@@ -701,6 +839,7 @@ Run from the repo root as `(ulimit -c 0; ulimit -v 4000000; timeout 600 nice -n 
 | whole path | `tests/test_e2e.py` |
 | live gateway (opt-in) | `tests/test_live_agentgateway.py`: `OFFICE_SMOKE=1 OFFICE_AGENTGATEWAY_BIN=/path/to/agentgateway` (checked with v1.8.1 linux-amd64, sha256 `69ed119d…bb191`); needs the `openssl` CLI; loopback only |
 | tickets | `tests/test_tickets.py` (loopback HTTP only; fake runner and `office`) |
+| warrants and courts | `tests/test_gate_court.py` (also `test_e_office_channel_warrant_and_agent_judge` in the live smoke) |
 
 ## 9. runner (engines and failover)
 
@@ -872,3 +1011,20 @@ authenticate the seat.
   exits 4 (busy);
 - tickets: after a restart, a job left running is labelled needs-human even if its runner is still alive;
 - tickets: the vendor payload shapes and signature headers marked [A] in `tickets/parse.py` are unverified.
+- courts:
+  - Only the bodies are signed. A writer of the gate DB can still delete a revocation, overrule or
+    court-denial row, or insert an approved approval (as before 3.7). The DB is gate-user-only, and the key is a
+    separate 0600 file.
+  - Rotating the key silently ends every warrant and precedent.
+- courts: identities, tiers and lineages are the operator's claims in the bench file [A], not IdP groups. `--as` on the
+  host CLI is trusted like `approve --as`.
+- courts: agent justices that judge each other's seats could collude; lineage and `[conflicts]` are the only guards,
+  and agent votes are advisory unless a class is delegated.
+- courts: an agent justice's docket shows other seats' call arguments for its `justice:` targets.
+- courts: listing calls on the `office` channel are not audit rows; filings, votes and rulings are `court_events`.
+- courts: a seat can still try many argument variants, each a separate request and case, up to `max_open_per_seat`.
+- courts: the `office` stub runs in the gate process, so with the gate down agentgateway 1.8.1 fails `initialize`
+  ("failed to send message", `office` exit 4) instead of answering `guardrail check failed` (exit 2). Both are
+  refusals; checked live. A stdio stub is not used: it made every agentgateway session a plain UUID (checked live).
+- courts: a Pass is final once returned; a revocation that lands between the gate's Pass and the upstream run does
+  not stop that one call (the same as approvals).

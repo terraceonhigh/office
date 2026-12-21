@@ -624,13 +624,19 @@ class Gate:
         with self.store.transaction() as conn:
             return court.overrule_precedent(conn, now, bench, precedent_id, by, reason)
 
+    def _reports(self):
+        bench, key, now = self._court()
+        if not bench.court["reports"]:
+            raise ValueError("reports are off (court.reports = false)")
+        return bench
+
     def stats(self) -> dict:
-        bench, _, _ = self._court()
+        bench = self._reports()
         with self.store.transaction() as conn:
             return court.stats(conn, bench)
 
     def export_precedent(self, min_count=3) -> list[dict]:
-        self._court()
+        self._reports()
         with self.store.transaction() as conn:
             return court.export(conn, self.policies, min_count)
 

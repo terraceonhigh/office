@@ -106,6 +106,9 @@ The boundary is the walls around the seat, not anything inside it:
     version.
   - Approvals expire, are consumed once, and are voided by any policy change. A seat can't approve its own request.
   - Raw params with duplicate keys, NaN or unexpected fields are refused.
+- **Courts (optional):** warrants and precedents are HMAC-signed with a gate-held key (owner-only file), are bound to
+  the seat's policy version, and never reach allow or deny entries; rulings are one-time leave, refusal or a
+  shape-bound precedent; nothing is granted on a timeout. See "Warrants and courts".
 - **Audit:** an append-only SQLite table in an owner-only file, plus one JSON line per decision on stderr. Each row
   holds the actor (which seat) and the subject (on whose authority). Calls allowed by an approval also record the
   approver.
@@ -114,6 +117,118 @@ The boundary is the walls around the seat, not anything inside it:
   its own JWT file, but the JWT only reaches what its policy allows.
 - **Harness:** launchers turn off built-in tools and load only the Office MCP server, and Codex runs with
   `-s read-only`. There is no in-harness review to bypass; the gate does the reviewing.
+
+## Warrants and courts
+
+What this adds over plain allow / ask / deny, honestly:
+- **Precedent reduces approval fatigue.** A yes or no can be ruled once for a call's shape, and identical-shape calls
+  are then decided without asking again. Warrants do the same for a whole scope, given up front.
+- **Petitions give denies a narrow exception path.** A deny entry marked appealable can be petitioned, with a reason,
+  for one exact call. Absolute denies stay absolute.
+- **Routing sends asks to the right owner.** A held call goes to the justice for its domain (finance for spend, the
+  channel owner for comms) rather than to one approver queue.
+
+It is optional (SPEC 3.7), turned on by a bench file and a gate key (`OFFICE_BENCH_FILE`, `OFFICE_GATE_KEY_FILE`).
+Without them the gate behaves exactly as above.
+
+**The default bench is the core court:**
+- one judge per case: the domain's justice, or else a principal acting alone;
+- the three verbs;
+- petitions against appealable denies.
+
+**Org-scale features are off until the bench file switches them on:**
+- appellate panels (`panel_size > 0`);
+- advisory agent clerks (`clerks > 0`);
+- delegation-of-authority tiers, classes and SLA escalation (`[[tiers]]`, `[[classes]]`);
+- agreement stats and codification export (`reports = true`).
+
+A seat's policy is three lists. **allow** runs. **ask** (`mode = "ask"`, the same as `"gate"`) goes to a trial court.
+**deny** is refused. A deny entry can be marked `appealable = true`, and the seat may then petition the court with a
+reason. Without that mark the entry is **absolute**: no court hears it, and only the sovereign lifts it, by editing
+the policy. Unlisted tools are absolute too.
+
+**Who is who.** These are the roles in a large organisation, written into `deploy/bench.example.toml`:
+- Leadership, risk and legal write the policy and the delegation-of-authority table.
+- The **sovereign** is any identity tagged `role:principal` or `role:sysadmin`. It issues warrants, overrules
+  precedent and may rule directly on any case.
+- IT is the court **registry**. It runs the gate and keeps the identities, tiers, SLAs, docket and audit. It is not a
+  default justice: it sits only for its own domain (`host`, `infra` and security settings), through a justice tag like
+  any other domain owner.
+- **Justices** are domain owners, chosen by `justice:<target glob>`: finance for spend, the data owner or privacy
+  office for customer data, engineering leads for code and production, the channel owner for comms.
+- Agent seats sit as **clerks**. They give an advisory opinion with a reason.
+
+**Warrants.** A warrant is a standing yes from the sovereign to one seat, over some of its ask-list tools:
+- Its scope is written in the policy's own vocabulary: `target.tool` globs, plus argument constraints (`allow`,
+  `allow_pattern`, `type`, `min`/`max`, `max_len`, `strict_args`). It can also carry its own count cap, `not_before`
+  and an expiry, and it may be revocable.
+- The body is HMAC-signed with the gate's key, so a DB edit can't widen it.
+- It never reaches allow or deny entries (the subset rule). Argument checks and caps still apply.
+- Revocation takes effect at once and ends every precedent made under the warrant. Any policy change voids it.
+
+How a call matches a warrant:
+- **in**: allowed. The audit row cites the warrant id and hash, with the subject set to the grantor.
+- **out**: the call goes to court like any ask.
+- **ambiguous** (a constrained argument is missing, or its value can't be checked): the call goes to court as a
+  *warrant* case, and a ruling there can set precedent tied to that warrant.
+
+Example (generic names): the principal's carte blanche for one seat's project tools, revocable at pleasure:
+
+```sh
+office-gate --bench /etc/office/bench.toml --key /run/office/gate.key warrant issue --as principal \
+  --grantee concierge --tool 'project.*' --note "carte blanche for project matters, at the principal's pleasure"
+office-gate ... warrant revoke w-... --as principal --reason "withdrawn"
+```
+
+A policy edit voids it, so re-issue it after every edit to that seat's policy.
+
+**Courts.**
+- **Trial.** An ask-list call is referred automatically: it stays pending, gets a `case_id`, and goes to one judge. A
+  petition against an appealable deny goes to a stricter bench: by default a human judge, and an all-human panel on
+  appeal.
+- **Three verbs**, stored and audited as different things:
+  - `deny`: refused, this request.
+  - `leave`: one-time leave for exactly this request hash, consumed once.
+  - `precedent --outcome allow|deny --vary A,B`: a standing, signed rule for the call's shape. It binds to the same
+    seat, subject, tool and argument names, with every value pinned except the named ones, which keep only their
+    JSON type.
+- **Appeal** (opt-in). Each side gets one appeal to a panel of N (odd, default 3): the seat appeals a refusal, the sovereign a
+  grant. The panel stands for leadership's discretion rather than error-correction. Its majority is final and sets
+  binding precedent, and only a panel or the sovereign can set a precedent that lifts a deny-list entry.
+- **Forbid wins.** A standing refusal beats a warrant, and beats an allow precedent of equal standing.
+- **No re-roll.** A refused request stays refused, and one on appeal stays pending.
+- **Delegation of authority** (opt-in). Classes (tool globs times magnitude: an amount range or a value set) name the tier that
+  rules at trial and on appeal. Judges must hold at least that tier. An unreadable magnitude takes the most senior
+  class the call could be in.
+- **Binding versus advisory** (opt-in, with clerks). A binding vote needs a human holding the tier, unless leadership sets
+  `agents_bind = true` on a class (earned autonomy). Agent justices otherwise file advisory opinions.
+  `office-gate courts stats` reports how often each agent's opinion matched the human ruling. The code never
+  delegates on its own.
+- **Segregation of duties.** These never sit on a case: the requester, its lineage, the call's subject, the seat's
+  sponsor, identities listed under `[conflicts]` for that seat, and (on appeal) the trial bench.
+- **Docket SLA** (opt-in, with tiers). Per tier, a timeout either stays pending, escalates one tier, or denies. It never allows.
+- **Codification** (opt-in, `reports`). `office-gate precedent export` turns repeated grants into suggested policy entries for leadership
+  to review. Nothing edits policy.
+
+**The seat's side.** The gateway target `office` is reserved. The gate answers it itself and never forwards it (a stub
+it serves on `OFFICE_TARGET_LISTEN` makes the name routable):
+- `office warrants`, `office cases`;
+- `office petition CALL_ID --text REASON` (the `call_id` comes in the refusal's data);
+- `office appeal CASE_ID --text REASON`;
+- `office docket` and `office rule CASE_ID deny|leave|precedent ... --reason` (agent judges and clerks, authenticated by
+  their own JWT).
+
+Judges see the call, the seat's reason, the policy entry, the warrant and the precedents. Everything the seat wrote is
+labelled as data. Every vote, opinion, filing and ruling is an append-only `court_events` row, also emitted as a JSON
+line.
+
+**The registry's side.** All commands take `--bench FILE --key FILE`:
+- `office-gate warrant issue|list|show|revoke`;
+- `office-gate adjudicate list|show|rule|appeal|sovereign`;
+- `office-gate precedent list|overrule|export`;
+- `office-gate courts stats`.
+
+`--as` must be a known identity. On the host CLI that means a human: agents rule through their seat.
 
 ## Engines and failover
 
@@ -285,8 +400,10 @@ availability for real OpenRouter ids without catalogue egress (`launchers/openco
 - No `infra.provision` and no subset rule. Provisioning is an approved `host.shell`-style call.
 - No device posture, multi-node HA or egress key injection. HA is `Restart=always` plus host backups.
 - It does not hold a gateway connection open while a human decides. The client polls with the identical call.
-- It does not rate-limit pending approvals, so a seat can open many by varying its arguments.
-- It does not authenticate the approver. `--as` is free text, and only access to the gate host and DB guards it.
+- Without a bench it does not rate-limit pending approvals, so a seat can open many by varying its arguments (with a
+  bench, open cases per seat are capped by `court.max_open_per_seat`).
+- It does not authenticate the approver. `--as` is free text, or with a bench a name from the bench file; only access
+  to the gate host and DB guards it.
 - It does not hide tool arguments from the audit sinks. The stderr audit line and the webhook body both carry
   arguments, so treat both as sensitive.
 - It does not ship a JWT issuer. The images and the pod and seat units have been built and booted once (rootless Podman

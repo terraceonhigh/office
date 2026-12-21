@@ -373,6 +373,12 @@ def draw_bench(bench: Bench, policies, *, kind, stage, src, exclude=(), tier=Non
                 chosen = [first, *rng.sample([j for j in binding if j is not first], n - 1)]
         else:
             chosen = rng.sample(binding, n)
+    if chosen is None and stage == "trial" and c["principal_fallback"]:
+        # the default court: a principal acting alone (same exclusions; tiers and justice tags don't apply)
+        sov = [i for i in bench.identities.values() if i.principal and i.human and norm_id(i.id) not in ex
+               and i.lineage not in lineages]
+        if sov:
+            chosen = [rng.choice(sov)]
     picked = {norm_id(j.id) for j in chosen or []}
     clerk_pool = [j for j in pool if not j.human and norm_id(j.id) not in picked]
     clerks = rng.sample(clerk_pool, min(c["clerks"], len(clerk_pool)))
@@ -603,6 +609,8 @@ def appeal(conn, now, bench: Bench, policies, case_id, *, party, text) -> dict:
     if trial["status"] != "decided":
         raise ValueError(f"the trial is {trial['status']}, not decided")
     c = bench.court
+    if c["panel_size"] < 1:
+        raise ValueError("appeals are not configured (court.panel_size = 0); the principal can act directly")
     if norm_id(party) == norm_id(trial["actor"]):
         side = "seat"
         if trial["outcome"] != "deny":
