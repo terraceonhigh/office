@@ -23,13 +23,11 @@ Fails closed (stderr message, nothing on stdout, exit 2) when:
   (it could be taken as a harness subcommand such as `claude update`);
 - codex `run`: `$CODEX_HOME/config.toml` defines any `mcp_servers` (top level or in a profile) or does not parse.
   `-c` only overrides keys and cannot remove a table the seat planted in its writable home;
-- opencode `run` [A]: a global opencode config exists under `${XDG_CONFIG_HOME:-$HOME/.config}/opencode/`
-  (it would be merged in). `OPENCODE_CONFIG_CONTENT` and `OPENCODE_CONFIG_DIR` are unset before exec.
+- opencode `run`: the launcher's own global config dir `launchers/opencode/xdg/opencode/` is missing.
 
 `run` execs the harness with stdin from `/dev/null`, so a never-closing pipe can't hang it and piped text
 can't join the task. The config checks run just before `exec`; a concurrent writer could still change the
-file in between (accepted for v1: the seat is idle while a job starts). A project-level `opencode.json` in
-the working directory or its parents is not checked.
+file in between (accepted for v1: the seat is idle while a job starts).
 
 The Office MCP server command is always `python3 -m office_bash.server --seat-root <root>`.
 
@@ -67,18 +65,23 @@ Never `bypassPermissions` or `--dangerously-skip-permissions`. `OFFICE_EFFORT` i
 `mcp_servers` (the deploy step owns that file). No `--dangerously-bypass-approvals-and-sandbox`,
 `workspace-write` or `danger-full-access`.
 
-## opencode [A] (not installed here; nothing below is verified)
+## opencode (verified live with opencode 2.6.6, 21 Dec 2026: `tests/test_live_opencode.py`)
 
-`opencode run -m M PROMPT`, with `OPENCODE_CONFIG=<abs>/launchers/opencode/office.json` exported by `run`.
+`opencode run --standalone -m M PROMPT`, with this environment set by `run`:
 
-| Item | Status |
+| Variable | Why |
 |---|---|
-| `opencode run` (non-interactive) and `-m provider/model` | [A] from memory of the opencode CLI docs; not checked against a live binary or current docs (no network in this build) |
-| `OPENCODE_CONFIG` env var pointing at a config file | [A] same; note opencode **merges** this with global/project configs rather than replacing them, so a seat's `HOME` must hold no other opencode config |
-| `mcp.office` `type: "local"`, `command` array, `enabled` | [A] |
-| `tools: {"*": false, "office_*": true}` (glob keys; MCP tools named `<server>_<tool>`) | [A]; newer opencode releases may deprecate `tools` in favour of `permission` |
-| `permission: edit/bash/webfetch = deny` | [A]; belt and braces with `tools` |
+| `OPENCODE_CONFIG=<abs>/launchers/opencode/office.json` | the seat's config (shape in `opencode/README.md`) |
+| `XDG_CONFIG_HOME=<abs>/launchers/opencode/xdg` | opencode loads its global config *directory* whole and merges it first. This points it at the launcher's empty, read-only one instead of the seat's writable `$HOME/.config/opencode` |
+| `OPENCODE_DISABLE_PROJECT_CONFIG=1` | without it, an `opencode.json` the seat writes into its working directory (or a parent) is merged in; in the live check a planted one re-enabled every built-in tool |
+| `OPENCODE_DISABLE_CLAUDE_CODE=1`, `OPENCODE_DISABLE_AUTOUPDATE=1` | don't read `CLAUDE.md`/`.claude` skills from the seat [A: effect not observed]; no update checks |
+| unset `OPENCODE_CONFIG_CONTENT`, `OPENCODE_CLI_CONFIG_CONTENT`, `OPENCODE_CONFIG_DIR` | inline or extra config from the caller's environment |
 
-Before using opencode: install it, run `opencode run --help`, read the config schema at
-opencode.ai/docs (config, mcp-servers, tools, permissions), and run one seat with a prompt that tries a
-built-in tool to confirm it is refused.
+`--standalone` runs a private server that ends with the process, instead of connecting to (or starting) opencode's
+shared background service. Without it a detached service could outlive the job [A: not observed either way].
+
+The live check runs the real binary with the env and argv `office-launch run` produces, in a network namespace with
+only loopback, against a fake model on 127.0.0.1. It showed that the config sources are exactly the launcher's
+global dir and `office.json`, even with an `opencode.json` planted in the working directory; that the model is
+offered only `office_bash`; that calls to `bash`/`shell`/`write` are refused ("No tool named ... is currently
+available") and do nothing; and that `office_bash` runs.

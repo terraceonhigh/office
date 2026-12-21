@@ -224,28 +224,28 @@ sidecar in the seat's pod.
 
 **opencode via OpenRouter.** An opencode engine uses `auth = "key:..."` (or `none`), never a subscription. Its
 config (`launchers/opencode/office.json`) points the built-in OpenRouter provider at keyproxy with a placeholder
-key, and model ids are `openrouter/<vendor>/<model>` [A]. Enforcement sits on the key, not in the request: give each
+key, and model ids are `openrouter/<vendor>/<model>`. Enforcement sits on the key, not in the request: give each
 seat its own OpenRouter inference key with a guardrail that sets the allowed models and providers, ZDR and a budget.
 Account, workspace, member and key layers intersect, and the strictest wins. The seat env must not carry
-`OPENROUTER_API_KEY`. **Unverified:** the `providers.openrouter.settings` shape and the older `tools` / `permission`
-keys that turn opencode's built-ins off have not been checked against an installed opencode, and the file mixes two
-schema generations. Until someone checks that the config loads and that a built-in tool is refused, the
-"built-ins off" guarantee for opencode seats is unproven. See `launchers/opencode/README.md`.
+`OPENROUTER_API_KEY`.
 
-**[A] Still to check (21 Dec 2026), before any opencode seat runs.** The provider block may use the wrong keys:
-`office.json` has `providers.openrouter.settings.{baseURL,apiKey}`, while other opencode releases use
-`provider.openrouter.options.{baseURL,apiKey}` (singular `provider`, `options`). Neither shape could be confirmed
-here: no opencode binary, no real opencode config on disk, and `https://opencode.ai/config.json` was not reachable.
-So the file was left as it is. With the opencode release the seat image actually installs:
+**Verified (21 Dec 2026) with opencode 2.6.6**, the official release binary, in a network namespace with only
+loopback and a fake model (`tests/test_live_opencode.py`, opt-in):
 
-1. Validate `office.json` against that release's `$schema` (`https://opencode.ai/config.json`), or run
-   `OPENCODE_CONFIG=launchers/opencode/office.json opencode debug config` [A: subcommand name] and confirm it loads
-   with no unknown-key warning.
-2. Confirm which provider shape it reads: point `baseURL` at a loopback listener and check that the request arrives
-   there, with no `OPENROUTER_API_KEY` in the env. If the singular `provider`/`options` form is the one read, move
-   the block there and update `tests/test_launchers.py`.
-3. Confirm that built-ins are off: ask it to run a built-in shell or edit tool and check that it is refused, then
-   move `tools`/`permission` to whatever keys that release documents.
+1. `office.json` validates against that release's schema with no deprecated keys, and `opencode debug config`
+   shows exactly two sources: the launcher's empty global config dir and `office.json`.
+2. `providers.openrouter.settings.{baseURL,apiKey}` is the shape it reads: the request arrives at the loopback
+   listener with the placeholder key and no `OPENROUTER_API_KEY` in the env. The old README guess, singular
+   `provider`/`options`, is the deprecated form.
+3. Built-ins are off: the model is offered only `office_bash`, and calls to `bash`, `shell` and `write` are refused
+   without running. The old `tools`/`permission` keys did work (opencode migrates them), but the file now uses
+   `permissions` plus `policies` (`tool.use`, and `provider.use` pinned to openrouter).
+
+Found on the way, and fixed in `office-launch`: opencode merges any `opencode.json` in its working directory or the
+parents, and loads its global config *directory* whole. A file the seat planted in its workspace re-enabled every
+built-in tool. The launcher now sets `OPENCODE_DISABLE_PROJECT_CONFIG=1`, points `XDG_CONFIG_HOME` at its own empty
+read-only dir, drops `OPENCODE_CLI_CONFIG_CONTENT` as well, and runs `opencode run --standalone`. Still [A]: model
+availability for real OpenRouter ids without catalogue egress (`launchers/opencode/README.md`).
 
 ## What v1 does NOT do
 
@@ -279,7 +279,6 @@ So the file was left as it is. With the opencode release the seat image actually
   a writable config file to store a generated session key (mount it read-only and set `SESSION_KEY`). Still
   unverified:
   - that no harness MCP client adds `_meta` keys other than `progressToken` (the gate denies any other);
-  - the opencode flags;
   - the egress hosts that subscription logins need.
 
 ## Context self-management

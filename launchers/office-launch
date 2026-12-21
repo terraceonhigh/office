@@ -122,7 +122,8 @@ opencode)
     static_root_check
     ocfg=$here/opencode/office.json
     [ -r "$ocfg" ] || die "missing $ocfg"
-    set -- opencode run -m "$model"
+    # --standalone: a private server that ends with this process, not opencode's shared background service.
+    set -- opencode run --standalone -m "$model"
     ;;
 *)
     die "unknown OFFICE_ENGINE '$engine' (claude|codex|opencode)"
@@ -156,13 +157,19 @@ sys.exit(3 if bad else 0)
         || die "$CODEX_HOME/config.toml is unreadable or defines mcp_servers; refusing (only the Office MCP may load)"
     ;;
 opencode)
-    # [A] opencode merges OPENCODE_CONFIG with global config and these env overrides; drop/refuse them.
-    unset OPENCODE_CONFIG_CONTENT OPENCODE_CONFIG_DIR
-    for g in "${XDG_CONFIG_HOME:-${HOME:-/nonexistent}/.config}/opencode/opencode.json" \
-             "${XDG_CONFIG_HOME:-${HOME:-/nonexistent}/.config}/opencode/opencode.jsonc" \
-             "${XDG_CONFIG_HOME:-${HOME:-/nonexistent}/.config}/opencode/config.json"; do
-        [ ! -e "$g" ] || die "global opencode config $g exists; refusing (it would be merged in)"
-    done
+    # Checked live with opencode 2.6.6 (README "opencode"): it merges, in order, the global config directory
+    # ($XDG_CONFIG_HOME/opencode, loaded whole), OPENCODE_CONFIG, and any opencode.json in the working directory
+    # or its parents. A project file the seat planted in /seat/workspace re-enabled every built-in tool. So: the
+    # global directory is the launcher's own empty, read-only one (never the seat's $HOME/.config), project
+    # config is off, and the inline-config variables are dropped.
+    xdg=$here/opencode/xdg
+    [ -d "$xdg/opencode" ] || die "missing $xdg/opencode"
+    unset OPENCODE_CONFIG_CONTENT OPENCODE_CONFIG_DIR OPENCODE_CLI_CONFIG_CONTENT
+    XDG_CONFIG_HOME=$xdg; export XDG_CONFIG_HOME
+    OPENCODE_DISABLE_PROJECT_CONFIG=1; export OPENCODE_DISABLE_PROJECT_CONFIG
+    # Not loading CLAUDE.md or ~/.claude skills from the seat [A: effect not observed], and no update checks.
+    OPENCODE_DISABLE_CLAUDE_CODE=1; export OPENCODE_DISABLE_CLAUDE_CODE
+    OPENCODE_DISABLE_AUTOUPDATE=1; export OPENCODE_DISABLE_AUTOUPDATE
     OPENCODE_CONFIG=$ocfg; export OPENCODE_CONFIG
     ;;
 esac

@@ -630,9 +630,10 @@ codex exec -m $OFFICE_MODEL -s read-only
 - `CODEX_HOME=/seat/home/.codex`, a dedicated home with no other `mcp_servers`.
 - `-s read-only` blocks `apply_patch` and shell writes. The Office MCP server is not confined by Codex's sandbox, by design.
 
-**opencode** [A], not installed here. Check against opencode docs at build time:
-- `OPENCODE_CONFIG=$LAUNCHERS/opencode/office.json` with `{"mcp": {"office": {"type": "local", "command": [...], "enabled": true}}, "tools": {"*": false, "office_*": true}, "permission": {"edit": "deny", "bash": "deny", "webfetch": "deny"}}`;
-- then `opencode run -m $OFFICE_MODEL PROMPT`.
+**opencode** (verified live with 2.6.6, `tests/test_live_opencode.py`; details in `launchers/README.md`):
+- `OPENCODE_CONFIG=$LAUNCHERS/opencode/office.json`: `{"mcp": {"servers": {"office": {"type": "local", "command": [...]}}}, "permissions": [deny *, allow office_*], "policies": [tool.use deny * / allow office_*, provider.use deny * / allow openrouter], "share": "disabled", "providers": {"openrouter": {"settings": {"baseURL", "apiKey"}}}}`;
+- `XDG_CONFIG_HOME=$LAUNCHERS/opencode/xdg` (empty, read-only), `OPENCODE_DISABLE_PROJECT_CONFIG=1`, `OPENCODE_DISABLE_CLAUDE_CODE=1`, `OPENCODE_DISABLE_AUTOUPDATE=1`; `OPENCODE_CONFIG_CONTENT`, `OPENCODE_CLI_CONFIG_CONTENT` and `OPENCODE_CONFIG_DIR` unset;
+- then `opencode run --standalone -m $OFFICE_MODEL PROMPT`.
 
 ## 7. Security invariants (each has a test)
 
@@ -792,8 +793,8 @@ in `keyproxy/README.md`):
 - SSE streams through chunk by chunk; `Set-Cookie` from upstream is dropped; no redirects followed;
 - logs: one line per request (seat, method, route, status, ms), exception class names only.
 
-opencode reaches OpenRouter through it (`launchers/opencode/office.json`, `providers.openrouter.settings`
-[A]); enforcement is the per-key OpenRouter guardrail (models, providers, ZDR, budget). keyproxy does not
+opencode reaches OpenRouter through it (`launchers/opencode/office.json`, `providers.openrouter.settings`,
+verified with opencode 2.6.6); enforcement is the per-key OpenRouter guardrail (models, providers, ZDR, budget). keyproxy does not
 authenticate the seat.
 
 ## 11. Open risks
@@ -804,8 +805,9 @@ authenticate the seat.
   re-send the call, which runs that tool again. Tool servers are operator-run, but don't point the gateway at one
   you don't trust;
 - the seat can read its own JWT;
-- the opencode flags and config schema are unverified [A]: `office.json` mixes `providers` (current docs)
-  with the older `tools`/`permission` keys, so built-ins-off for opencode seats is unproven;
+- (Resolved 21 Dec 2026: the opencode flags and config schema, verified live with opencode 2.6.6.) Still [A]:
+  whether real OpenRouter model ids are available to opencode without catalogue egress, and opencode has no
+  harness-side MCP tool timeout set;
 - the grpcio dependency;
 - runner: `auth` does nothing at runtime; opencode may still use an OAuth in its own auth store;
 - runner: a SIGKILLed runner takes the harness with it (`PR_SET_PDEATHSIG`, Linux only), but only the process

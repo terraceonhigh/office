@@ -63,14 +63,24 @@ def test_codex_effort_passed_when_set():
 
 
 def test_opencode_config_denies_builtins():
+    # The opencode 2.6.6 shape, checked live (tests/test_live_opencode.py): deny-all, then allow office_* only,
+    # in both `permissions` (tool use) and `policies` (tool.use hides the rest; provider.use pins openrouter).
     a = parsed("opencode")
-    assert a[0] == "opencode" and "run" in a
+    assert a[:3] == ["opencode", "run", "--standalone"]
     cfg_path = ROOT / "launchers" / "opencode" / "office.json"
     cfg = json.loads(cfg_path.read_text())
-    assert list(cfg["mcp"]) == ["office"]
-    assert cfg["tools"].get("*") is False
-    for k in ("edit", "bash", "webfetch"):
-        assert cfg["permission"][k] == "deny"
+    assert set(cfg) == {"$schema", "mcp", "permissions", "policies", "share", "providers"}   # no deprecated keys
+    assert list(cfg["mcp"]["servers"]) == ["office"]
+    assert cfg["mcp"]["servers"]["office"]["command"] == ["python3", "-m", "office_bash.server", "--seat-root", "/seat"]
+    assert cfg["permissions"] == [{"action": "*", "resource": "*", "effect": "deny"},
+                                  {"action": "office_*", "resource": "*", "effect": "allow"}]
+    assert cfg["policies"] == [
+        {"action": "tool.use", "resource": "*", "effect": "deny"},
+        {"action": "tool.use", "resource": "office_*", "effect": "allow"},
+        {"action": "provider.use", "resource": "*", "effect": "deny"},
+        {"action": "provider.use", "resource": "openrouter", "effect": "allow"}]
+    assert list(cfg["providers"]) == ["openrouter"]
+    assert cfg["providers"]["openrouter"]["settings"]["baseURL"].startswith("http://127.0.0.1:")
 
 
 @pytest.mark.parametrize("env", [
@@ -127,9 +137,11 @@ def test_documented_rejections(engine, extra, args):
 STUB = """#!/usr/bin/env python3
 import json, os, sys
 json.dump({"argv": [os.path.basename(sys.argv[0])] + sys.argv[1:], "stdin": sys.stdin.read(),
-           "CODEX_HOME": os.environ.get("CODEX_HOME"), "OPENCODE_CONFIG": os.environ.get("OPENCODE_CONFIG"),
-           "OPENCODE_CONFIG_CONTENT": os.environ.get("OPENCODE_CONFIG_CONTENT"),
-           "CLAUDE_CONFIG_DIR": os.environ.get("CLAUDE_CONFIG_DIR")}, sys.stdout)
+           "env": dict(os.environ),
+           **{k: os.environ.get(k) for k in (
+               "CODEX_HOME", "OPENCODE_CONFIG", "OPENCODE_CONFIG_CONTENT", "OPENCODE_CLI_CONFIG_CONTENT",
+               "OPENCODE_CONFIG_DIR", "XDG_CONFIG_HOME", "OPENCODE_DISABLE_PROJECT_CONFIG",
+               "OPENCODE_DISABLE_CLAUDE_CODE", "OPENCODE_DISABLE_AUTOUPDATE", "CLAUDE_CONFIG_DIR")}}, sys.stdout)
 """
 
 
@@ -186,15 +198,21 @@ def test_codex_refuses_planted_mcp_server(stubs):
         assert p.returncode == 2 and p.stdout == "", bad
 
 
-def test_opencode_refuses_global_config_and_drops_inline_override(stubs):
-    p, _ = _run("opencode", stubs, OPENCODE_CONFIG_CONTENT='{"tools": {"*": true}}')
-    assert p.returncode == 0, p.stderr
-    assert json.loads(p.stdout)["OPENCODE_CONFIG_CONTENT"] is None
-    g = stubs["home"] / ".config" / "opencode"
+def test_opencode_ignores_seat_config_and_drops_inline_overrides(stubs):
+    g = stubs["home"] / ".config" / "opencode"            # a global config the seat planted in its own home
     g.mkdir(parents=True)
-    (g / "opencode.json").write_text("{}")
-    p, _ = _run("opencode", stubs)
-    assert p.returncode == 2 and p.stdout == ""
+    (g / "opencode.json").write_text('{"permissions": [{"action": "*", "resource": "*", "effect": "allow"}]}')
+    p, _ = _run("opencode", stubs, OPENCODE_CONFIG_CONTENT='{"tools": {"*": true}}',
+                OPENCODE_CLI_CONFIG_CONTENT="{}", OPENCODE_CONFIG_DIR=str(g), XDG_CONFIG_HOME=str(stubs["home"]))
+    assert p.returncode == 0, p.stderr
+    out = json.loads(p.stdout)
+    for k in ("OPENCODE_CONFIG_CONTENT", "OPENCODE_CLI_CONFIG_CONTENT", "OPENCODE_CONFIG_DIR"):
+        assert out[k] is None, k
+    xdg = ROOT / "launchers" / "opencode" / "xdg"
+    assert out["XDG_CONFIG_HOME"] == str(xdg.resolve())
+    assert [p.name for p in (xdg / "opencode").iterdir()] == [".keep"]       # loaded whole by opencode: keep empty
+    assert out["OPENCODE_DISABLE_PROJECT_CONFIG"] == "1"
+    assert out["OPENCODE_DISABLE_CLAUDE_CODE"] == "1" and out["OPENCODE_DISABLE_AUTOUPDATE"] == "1"
 
 
 # Per-seat accounts (latent): sub:<name> selects $root/home/<name> as the vendor login folder.
