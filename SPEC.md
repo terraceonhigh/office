@@ -627,6 +627,7 @@ Run from the repo root as `(ulimit -c 0; ulimit -v 4000000; timeout 600 nice -n 
 | runner | `tests/test_runner.py` (fake `claude`/`codex` replaying `tests/fixtures/runner/*.jsonl`) |
 | keyproxy | `tests/test_keyproxy.py` (loopback upstream only) |
 | whole path | `tests/test_e2e.py` |
+| tickets | `tests/test_tickets.py` (loopback HTTP only; fake runner and `office`) |
 
 ## 9. runner (engines and failover)
 
@@ -711,4 +712,12 @@ authenticate the seat.
   own cooldowns or forge the end-of-context delimiter in the restart prompt;
 - deploy: `seat@.container` does not yet mount `/run/office/engines.toml`, and there is no keyproxy sidecar
   unit;
-- keyproxy: no seat authentication; bind it where only that seat can connect.
+- keyproxy: no seat authentication; bind it where only that seat can connect;
+- tickets: the gate's subject for a ticket job is the seat JWT's `office_subject`, not the labeller; the labeller is
+  only in the adapter's own audit log (fix: a short-lived per-job JWT carrying `office_subject`);
+- tickets: HMAC does not stop a replay of a captured delivery that carries no delivery id; dedupe bounds it to one
+  job per ticket at a time;
+- tickets: label provenance needs every label change sent to the adapter; a removal it never sees, then a re-add by
+  a non-dispatcher, still counts as vouched for;
+- tickets: a stale entry is detected by its owner's pid; pid reuse can keep one alive (it then blocks that ticket);
+- tickets: the vendor payload shapes and signature headers marked [A] in `tickets/parse.py` are unverified.

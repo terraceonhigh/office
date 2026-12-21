@@ -1,0 +1,37 @@
+# Ticket adapter config. Check it with: python -m tickets check --config FILE
+listen = "127.0.0.1:9090"                       # put a TLS reverse proxy in front for a public webhook URL
+secret_file = "/etc/office/tickets/webhook.secret"
+state_dir = "/var/lib/office/tickets"
+default_data_class = "confidential"             # a ticket with no data: label is treated as this class
+# trigger_label = "agent:go"
+# allow_unattributed = false
+
+[dispatchers]
+users = ["5b10a2844c20165700ede21g"]
+groups = ["agent-dispatchers"]
+
+[data_classes]
+public = []
+internal = ["zdr", "onprem"]
+confidential = ["zdr", "onprem"]
+
+[gateway]
+office = ["office"]
+url = "http://office-gateway:3000/mcp"
+jwt_file = "/etc/office/seats/tickets.jwt"
+
+[tools]
+ticket = "jira_get_issue"
+comment = "jira_add_comment"
+transition = "jira_transition"
+labels = "jira_edit_labels"
+
+[[seats]]
+name = "researcher"
+attrs = ["python", "docs"]
+engines = "/etc/office/engines/researcher.toml"
+seat_dir = "/srv/office/seats/researcher"
+jwt_file = "/etc/office/seats/researcher.jwt"
+runner = ["podman", "exec", "seat-researcher", "python3", "-m", "runner"]
+runner_config = "/run/office/engines.toml"
+runner_seat_dir = "/seat"
