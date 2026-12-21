@@ -707,3 +707,55 @@ def test_example_bench_loads_and_it_is_registry_not_a_default_justice():
     assert "registry" not in [j.id for j in b.justices("chat")] and "registry" in [j.id for j in b.justices("host")]
     assert b.classify("pay", "create_payment", {"amount": 10})["name"] == "spend-small"
     assert b.classify("pay", "create_payment", {})["trial_tier"] == "director"       # unreadable: senior class
+
+
+def test_office_gate_cli_court_commands(tmp_path, capsys):
+    import os
+    import shutil
+    from pathlib import Path
+    from gate import approve_cli
+    from gate.bench import FileBench
+    from gate.core import Gate
+    from gate.policy import DirPolicySource
+    from gate.store import Store
+    root = Path(__file__).resolve().parent.parent
+    pdir = tmp_path / "policies"
+    pdir.mkdir()
+    shutil.copy(root / "deploy" / "policies" / "researcher.toml", pdir)
+    bench = tmp_path / "bench.toml"
+    bench.write_text('[[identities]]\nid = "boss"\nkind = "human"\ntags = ["role:principal", "justice:*"]\n'
+                     '[[identities]]\nid = "ann"\nkind = "human"\ntags = ["justice:*"]\n')
+    key = tmp_path / "gate.key"
+    key.write_bytes(os.urandom(32).hex().encode())
+    key.chmod(0o600)
+    base = ["--db", str(tmp_path / "g.db"), "--policies", str(pdir), "--bench", str(bench), "--key", str(key)]
+
+    def run(*a):
+        rc = approve_cli.main([*base, *a])
+        out = capsys.readouterr()
+        return rc, (json.loads(out.out) if rc == 0 else out.err)
+    rc, w = run("warrant", "issue", "--as", "boss", "--grantee", "researcher", "--tool", "chat.send_message",
+                "--args-json", '{"channel": {"allow": ["#lab"]}}', "--note", "standing yes")
+    assert rc == 0 and w["scope"]["args"] == {"channel": {"allow": ["#lab"]}}
+    assert run("warrant", "issue", "--as", "ann", "--grantee", "researcher", "--tool", "chat.*")[0] == 2
+    rc, ws = run("warrant", "list", "--live")
+    assert rc == 0 and [x["warrant_id"] for x in ws] == [w["warrant_id"]]
+    gate = Gate(DirPolicySource(pdir), Store(tmp_path / "g.db"), bench=FileBench(bench, key))
+    d = gate.decide(call(arguments={"channel": "#ops", "text": "x"}))
+    assert d.verdict == "pending"
+    rc, dock = run("adjudicate", "list")
+    assert rc == 0 and [c["case_id"] for c in dock] == [d.case_id]
+    judge = dock[0]["bench"][0]
+    rc, out = run("adjudicate", "rule", d.case_id, "precedent", "--as", judge, "--outcome", "allow", "--vary", "text")
+    assert rc == 0 and out["outcome"] == "allow"
+    assert gate.decide(call(arguments={"channel": "#ops", "text": "y"})).verdict == "allow"
+    rc, ps = run("precedent", "list")
+    assert rc == 0 and len(ps) == 1
+    rc, ex = run("precedent", "export", "--min-count", "5")
+    assert rc == 0 and ex[0]["suggested_mode"] == "allow"
+    assert run("courts", "stats")[0] == 0
+    assert run("precedent", "overrule", ps[0]["precedent_id"], "--as", "ann")[0] == 2
+    assert run("precedent", "overrule", ps[0]["precedent_id"], "--as", "boss", "--reason", "too wide")[0] == 0
+    assert run("warrant", "revoke", w["warrant_id"], "--as", "boss")[0] == 0
+    rc, err = approve_cli.main(["--db", str(tmp_path / "g.db"), "--policies", str(pdir), "warrant", "list"]), None
+    assert rc == 2                                     # no bench configured: refused, not a crash
