@@ -35,3 +35,7 @@ jwt_file = "/etc/office/seats/researcher.jwt"
 runner = ["podman", "exec", "seat-researcher", "office-runner"]
 runner_config = "/run/office/engines.toml"
 runner_seat_dir = "/seat"
+# The runner's own state dir (deploy/quadlet/seat@.container): host path, where .runner.lock is probed, and the
+# path inside the seat container. Without these the adapter probes a lock in the seat folder the runner never takes.
+state_dir = "/srv/office/runner-state/researcher"
+runner_state_dir = "/run/office-runner"

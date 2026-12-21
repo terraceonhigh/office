@@ -50,9 +50,10 @@
     runner = ["podman", "exec", "seat-researcher", "office-runner"]   # required: argv, no shell
     # runner_config = "/run/office/engines.toml"         # the paths as the runner sees them (default: as above)
     # runner_seat_dir = "/seat"
-    # state_dir = "/srv/office/runner/researcher"        # the runner's state dir (host path; .runner.lock is probed
-    # runner_state_dir = "/run/office/runner"            # here instead), and as the runner sees it (--state-dir;
-    #                                                    # default: state_dir). Unset: the seat folder (back-compat)
+    state_dir = "/srv/office/runner-state/researcher"    # the runner's state dir (host path; .runner.lock is probed
+    runner_state_dir = "/run/office-runner"              # here instead), and as the runner sees it (--state-dir;
+    #                                                    # default: state_dir). Unset: the seat folder (back-compat).
+    #                                                    # With deploy/quadlet/seat@.container both must be set as here.
     # env = { OFFICE_SEAT = "researcher" }               # extra env (podman exec does not pass env through [A])
 """
 from __future__ import annotations

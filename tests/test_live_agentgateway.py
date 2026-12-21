@@ -360,3 +360,7 @@ def test_z_gate_down_fails_closed(stack):
         stack.start_gate()
     rc, out = stack.office(RESEARCHER, "call", "chat_read_messages")
     assert rc == 0, out
+    # SESSION_KEY was used: session ids are encrypted, not agentgateway's plain base64 JSON ("eyJ...")
+    ids = set(re.findall(r"mcp\.session\.id=(\S+)", stack.gw_log.read_text()))
+    long_ids = {i for i in ids if len(i) > 36}
+    assert long_ids and not any(i.startswith("eyJ") for i in long_ids), sorted(ids)[:3]

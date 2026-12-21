@@ -57,7 +57,8 @@ python3 -m venv .venv
    writable file and no key it rewrites the file to store a generated one.
 3. **Seat keys.** Issue each seat a JWT with `iss: office`, `aud: office-gateway`, `sub: <seat>` and an optional
    `office_subject`. Put the public key in the gateway's JWKS file and the token in
-   `/etc/office/seats/<seat>.jwt` (mode 0600).
+   `/etc/office/seats/<seat>.jwt` (mode 0600), then `podman secret create office-seat-<seat>-jwt` from it (the seat
+   unit mounts the secret, not the file).
 4. **Gate.** Run `OFFICE_GATE_DB=/var/lib/office/gate.db OFFICE_POLICY_DIR=/etc/office/policies
    [OFFICE_APPROVAL_WEBHOOK=https://...] python -m gate.extmcp_server`. It listens only on 127.0.0.1:9070, so run it
    in the same network namespace as agentgateway (the same pod, or both on the host).
@@ -71,7 +72,9 @@ python3 -m venv .venv
    `podman exec seat-<seat> office-runner run "<prompt>"`. [A] Not yet built or started on a Podman host.
 6. **Approvals.** The webhook receives each new pending approval as JSON. Decide on the gate host with
    `python -m gate.approve_cli list | show ID | approve ID --as you@example.org | reject ID --as ...`.
-7. **Freeze a seat.** Delete or rotate `/etc/office/seats/<seat>.jwt` and its JWKS entry, then reload the gateway.
+7. **Freeze a seat.** Remove the seat's key from the JWKS file and reload the gateway: that is what stops its calls.
+   Then `podman secret rm office-seat-<seat>-jwt` and delete `/etc/office/seats/<seat>.jwt` (podman keeps its own copy
+   of a secret, so deleting the file alone changes nothing).
 
 ## Security model
 

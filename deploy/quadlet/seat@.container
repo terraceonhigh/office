@@ -10,7 +10,7 @@
 #   (root in the container, with only the capabilities added below; it runs the harness as `seat` via
 #   --harness-user, which clears every capability, and keeps cooldowns/lock in /run/office-runner, which the seat
 #   user cannot write.)
-# Freeze a seat: delete the office-seat-<seat>-jwt secret and the key's JWKS entry, then reload the gateway.
+# Freeze a seat: remove its key from the JWKS file and reload the gateway; then podman secret rm office-seat-<seat>-jwt.
 [Unit]
 Description=Office seat %i
 After=office-egress.service

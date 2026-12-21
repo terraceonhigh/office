@@ -192,7 +192,38 @@ def test_images_bake_in_no_credentials_and_run_unprivileged():
     assert "OFFICE_RUNNER_STATE_DIR=/run/office-runner" in seat and "chmod 0700 /run/office-runner" in seat
     assert "COPY gate" not in seat and "COPY keyproxy" not in seat                   # no gate or key code in a seat
     # the root runner is started in WORKDIR /seat (seat-writable): python must never import from the cwd
-    assert "PYTHONSAFEPATH=1" in seat and "cd / || exit 70" in seat and "exec python3 -P -m runner" in seat
+    assert "PYTHONSAFEPATH=1" in seat and "PYTHONNOUSERSITE=1" in seat
+    assert "cd / || exit 70" in seat and "exec python3 -s -P -m runner" in seat
+    # the root runner's announcer runs the `office` stub: no user site there either
+    assert "python3 -s -m office_bash.cli" in (ROOT / "office_bash" / "office").read_text()
     assert re.search(r"^USER 1103:1103$", gw, re.M)
     ignore = (ROOT / ".containerignore").read_text().split()
     assert ".git" in ignore and ".venv" in ignore and "gate/_gen" in ignore
+
+
+def test_dash_s_keeps_seat_planted_user_site_code_out(tmp_path):
+    """Why office-runner passes -s: with HOME in the seat, a .pth file in the user site runs on startup even with -P.
+    Uses the base interpreter (a venv without system site-packages would hide this)."""
+    import subprocess
+    import sys
+    base = getattr(sys, "_base_executable", sys.executable)
+    home = tmp_path / "home"
+    env = {"HOME": str(home), "PATH": "/usr/bin:/bin"}
+    usersite = subprocess.run([base, "-c", "import site; print(site.getusersitepackages())"], env=env,
+                              capture_output=True, text=True, timeout=30).stdout.strip()
+    if not usersite.startswith(str(home)):
+        pytest.skip(f"user site not under HOME here: {usersite!r}")
+    Path(usersite).mkdir(parents=True)
+    (Path(usersite) / "zz.pth").write_text('import os; open(os.environ["MARK"], "w").write("x")\n')
+
+    def fires(*flags):
+        mark = tmp_path / f"mark{len(flags)}"
+        subprocess.run([base, *flags, "-c", "pass"], env={**env, "MARK": str(mark)}, timeout=30, cwd="/",
+                       capture_output=True)
+        return mark.exists()
+    if not fires("-P"):
+        pytest.skip("this interpreter does not load the user site at all (control did not fire)")
+    assert not fires("-s", "-P")
+    assert not subprocess.run([base, "-P", "-c", "pass"], env={**env, "MARK": str(tmp_path / "m"),
+                                                                "PYTHONNOUSERSITE": "1"}, timeout=30).returncode
+    assert not (tmp_path / "m").exists()

@@ -580,7 +580,7 @@ belong to the host.
     - the three management addresses are loopback, `unix:` or `off`; top-level `gateways` carry only `port` and
       `bindAddress`, and `mcp.gateways` names one of them.
   - CLI: `python -m deploy.check_config CONFIG.json POLICY_DIR`, exit 1 on problems. This is v1's `office policy check`.
-- Freezing a seat: delete or rotate its JWT (`/etc/office/seats/<seat>.jwt`) and its JWKS entry, then reload the gateway. That's one documented line in the README; there is no command.
+- Freezing a seat: remove its key from the gateway's JWKS file and reload the gateway; then remove its JWT (`podman secret rm office-seat-<seat>-jwt` and the host file). Podman keeps its own copy of a secret, so deleting the host file alone does nothing. One documented line in the README; there is no command.
 
 ## 5. Seat env file (`/etc/office/seats/<seat>.env`; example in `deploy/seat.env.example`)
 
@@ -839,12 +839,18 @@ authenticate the seat.
   can change its own cooldowns. `--state-dir` plus `--harness-user` fixes that, and `seat@.container` uses both; that
   unit has not been started yet [A]. The runner is then root in the seat container with SETUID, SETGID, KILL, CHOWN,
   DAC_OVERRIDE and FOWNER, so its own file handling in the seat folder must stay symlink-safe (it opens seat paths
-  one component at a time with O_NOFOLLOW). `handover.md` is still seat-written content in the restart prompt (fenced, not trusted);
+  one component at a time with O_NOFOLLOW), and Python must not load code from the seat: it starts in `/seat` with
+  `HOME=/seat/home`, so the image sets `PYTHONSAFEPATH=1` and `PYTHONNOUSERSITE=1`, and `office-runner` runs
+  `cd / && python3 -s -P -m runner` (`-P` alone still runs a `.pth` from the user site; checked). `handover.md` is still seat-written content in the restart prompt (fenced, not trusted);
 - deploy: images (`deploy/images/*.Containerfile`) and units (`seat@`, `seat-keyproxy@`, `office-gateway.pod`,
   `office-agentgateway`, `office-gate`) are hadolint-clean and unit-tested but not built or started [A]; the
   quadlet features they rely on (`Network=<name>.container`, `NetworkAlias=` in a `.pod`, `Secret=` with
   `uid`/`mode`) are unverified on a real Podman;
 - keyproxy: no seat authentication; bind it where only that seat can connect;
+- agentgateway runs the gate before its `mcpAuthorization` rules. While the gateway config lags a policy edit, a
+  call the rules would block can still be decided by the gate first: an allow there counts toward caps (and an
+  approved call consumes its approval) even though the gateway then refuses it. Re-run `deploy.check_config` and
+  reload the gateway with every policy change;
 - tickets: the gate's subject for a ticket job is the seat JWT's `office_subject`, not the labeller; the labeller is
   only in the adapter's own audit log (fix: a short-lived per-job JWT carrying `office_subject`);
 - tickets: HMAC does not stop a replay of a captured signed body. The delivery-id header is not covered by the MAC,

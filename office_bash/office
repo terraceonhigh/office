@@ -2,4 +2,4 @@
 # `office` CLI stub for the seat image: install as /usr/local/bin/office (Debian's /etc/profile resets PATH in
 # bash -l, so a venv bin directory would vanish). Needs office_bash importable by python3 (site-packages or the
 # image's PYTHONPATH), the same as `python3 -m office_bash.server`.
-exec python3 -m office_bash.cli "$@"
+exec python3 -s -m office_bash.cli "$@"

@@ -46,7 +46,7 @@ COPY runner /opt/office/runner
 COPY launchers /opt/office/launchers
 RUN install -m 0755 /opt/office/office_bash/office /usr/local/bin/office \
  && ln -s /opt/office/launchers/office-launch /usr/local/bin/office-launch \
- && printf '#!/bin/sh\ncd / || exit 70\nexec python3 -P -m runner "$@"\n' > /usr/local/bin/office-runner \
+ && printf '#!/bin/sh\ncd / || exit 70\nexec python3 -s -P -m runner "$@"\n' > /usr/local/bin/office-runner \
  && chmod 0755 /usr/local/bin/office-runner /opt/office/launchers/office-launch /opt/office/launchers/office-seat-login \
  && find /opt/office -name __pycache__ -prune -exec rm -rf {} + \
  && useradd --uid 1000 --user-group --home-dir /seat/home --no-create-home --shell /bin/bash seat \
@@ -54,10 +54,13 @@ RUN install -m 0755 /opt/office/office_bash/office /usr/local/bin/office \
  && chmod 0700 /run/office-runner
 
 # Debian's /etc/profile resets PATH for `bash -l` (office.bash), so everything the seat calls is in /usr/local/bin.
-# PYTHONSAFEPATH: `python3 -m X` must never import from the working directory. The runner is root and is started
-# by `podman exec` in WORKDIR /seat, which the seat can write: a planted /seat/runner/ would otherwise run as root.
+# PYTHONSAFEPATH / PYTHONNOUSERSITE: python must never import from the working directory or the user site. The
+# runner is root, started by `podman exec` in WORKDIR /seat with HOME=/seat/home, both seat-writable: a planted
+# /seat/runner/, or a .pth / usercustomize.py in /seat/home/.local/lib/python3.*/site-packages (which `-P` alone
+# does not stop; checked with Debian's python3.13), would otherwise run as root. office-runner also passes -s -P.
 ENV PYTHONPATH=/opt/office \
     PYTHONSAFEPATH=1 \
+    PYTHONNOUSERSITE=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     OFFICE_SEAT_ROOT=/seat \
     HOME=/seat/home \
