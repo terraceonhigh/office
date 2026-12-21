@@ -362,7 +362,8 @@ def _context(a) -> int:
         return EXIT_OK
     try:
         info, entries = _session_entries(X, seat)
-        rows, fill = X.turns(entries), X.context_fill(entries)
+        # context_window comes from the engine config via session.json; seat-writable, but advisory only.
+        rows, fill = X.turns(entries), X.context_fill(entries, window=info.get("context_window"))
     except X.Unavailable as exc:
         print(f"not available: {exc}. Use `office context reset` (restart from handover.md) instead.")
         return EXIT_TOOL_ERROR

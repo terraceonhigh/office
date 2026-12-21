@@ -130,6 +130,8 @@ class Runner:
         self.context_lines, self.context_max_chars = int(context_lines), int(context_max_chars)
         self.ctx_max_ops = int(ctx_max_ops)
         self.last_session: str | None = None         # claude session id seen in the last attempt's events
+        self._forks: dict[str, str] = {}             # forks this job created, not yet confirmed: session -> engine
+        self._forks_on_disk = False
         self.clock, self.sleep = clock, sleep
         self._announce = announce
         self.seat = seat or self.env.get("OFFICE_SEAT") or "seat"
@@ -190,7 +192,17 @@ class Runner:
                 continue
 
     def attempt(self, e: Engine, prompt: str, extra_env: dict | None = None) -> tuple[C.Signal, list[C.Signal]]:
-        """Run once. Returns (final signal, soft quota signals). Sets self.last_session (claude only)."""
+        """Run once. Returns (final signal, soft quota signals). Sets self.last_session (claude only).
+        Every launch first deletes the unconfirmed forks it supersedes (all but the session it resumes); a fork
+        launch that ends ok confirms its fork, which is then kept."""
+        self._sweep_forks(keep=(extra_env or {}).get("OFFICE_RESUME"))
+        sig, soft = self._attempt(e, prompt, extra_env)
+        if sig.cls == C.OK and self.last_session in self._forks:
+            del self._forks[self.last_session]
+            self._save_forks()
+        return sig, soft
+
+    def _attempt(self, e: Engine, prompt: str, extra_env: dict | None) -> tuple[C.Signal, list[C.Signal]]:
         signals: list[C.Signal] = []
         self.last_session = None
         self._session_info(e, None)
@@ -242,6 +254,11 @@ class Runner:
                             and ev.get("subtype") == "init" and X.is_uuid(ev.get("session_id"))):
                         self.last_session = ev["session_id"]
                         self._session_info(e, self.last_session)
+                        x = extra_env or {}
+                        if (x.get("OFFICE_FORK") and self.last_session != x.get("OFFICE_RESUME")
+                                and self.last_session not in self._forks):
+                            self._forks[self.last_session] = e.key       # recorded before the launch ends
+                            self._save_forks()
                     s = C.classify_event(e.harness, ev, self.quota_used_pct)
                     if s:
                         signals.append(s)
@@ -295,7 +312,17 @@ class Runner:
             except StateError as x:
                 self.announce(f"runner stopped: {x}")
                 return JobResult("config", EXIT_CONFIG, detail=str(x))
-            return self._job(st, prompt)
+            self._forks = {}
+            leftover = X.read_forks(self.seat_dir)          # forks of a runner that died mid-launch: orphans
+            for f in leftover:
+                self._delete_fork(f["session_id"], f["engine"])
+            if leftover:
+                X.write_forks(self.seat_dir, [])
+            try:
+                return self._job(st, prompt)
+            finally:
+                self._forks = {}                             # the fork a job ends on is kept: its record goes
+                self._save_forks()
         finally:
             lock.close()
 
@@ -376,11 +403,34 @@ class Runner:
         self.announce(res.detail)
         return res
 
+    # --- forks the runner created (runner/context.py, "forks the runner created") ----------------------------------
+
+    def _save_forks(self) -> None:
+        if self._forks or self._forks_on_disk:
+            X.write_forks(self.seat_dir, [{"session_id": s, "engine": k} for s, k in self._forks.items()])
+            self._forks_on_disk = bool(self._forks)
+
+    def _delete_fork(self, session_id: str, engine_key: str) -> None:
+        e = next((x for x in self.engines.engines if x.key == engine_key and x.harness == "claude"), None)
+        if e is None:                                  # not one of this seat's claude engines: leave it alone
+            return
+        if X.delete_session(X.claude_config_dir(self.env, self.seat_dir, e.auth), session_id):
+            self.announce(f"removed orphan fork {session_id}")
+
+    def _sweep_forks(self, keep: str | None) -> None:
+        gone = [s for s in self._forks if s != keep]
+        for s in gone:
+            self._delete_fork(s, self._forks.pop(s))
+        if gone:
+            self._save_forks()
+
     # --- context requests (the model holds the scissors) ----------------------------------------------------
 
     def _session_info(self, e: Engine, session_id: str | None) -> None:
         """For `office context list` only; the runner never reads this file back."""
         info = {"harness": e.harness, "engine": e.key, "session_id": session_id}
+        if e.context_window:
+            info["context_window"] = e.context_window
         if e.harness == "claude":
             info["config_dir"] = str(X.claude_config_dir(self.env, self.seat_dir, e.auth))
         X.write_session(self.seat_dir, info)

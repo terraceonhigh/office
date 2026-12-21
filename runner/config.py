@@ -7,6 +7,7 @@
     effort = "low"                     # optional
     auth = "sub:codex-main"            # sub:<login-dir-name> | key:<key-name> | none
     labels = ["zdr"]                   # the sysadmin's claims; Office does not verify them
+    context_window = 1000000           # optional, tokens; `office context list` measures fill against it
 
 Load-time checks, fail closed (the config does not load, ConfigError):
   schema   unknown keys, wrong types, empty engine list, duplicate engines;
@@ -31,7 +32,8 @@ _LABEL = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 _EFFORT = re.compile(r"^[a-z]{1,16}$")                      # office-launch accepts lowercase letters only
 _MODEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}$")
 TOP_KEYS = {"requires", "engines"}
-ENGINE_KEYS = {"harness", "model", "effort", "auth", "labels"}
+ENGINE_KEYS = {"harness", "model", "effort", "auth", "labels", "context_window"}
+WINDOW_MIN, WINDOW_MAX = 1000, 100_000_000
 
 
 class ConfigError(ValueError):
@@ -45,6 +47,7 @@ class Engine:
     auth: str
     effort: str | None = None
     labels: tuple[str, ...] = ()
+    context_window: int | None = None          # not part of key: adding it must not reset cooldowns
 
     @property
     def key(self) -> str:
@@ -87,7 +90,11 @@ def _engine(i: int, d) -> Engine:
         if vendor is None or SUB_HARNESS[vendor] != harness:
             raise ConfigError(f"{where}: auth {auth!r} is a subscription login; it may only run in its vendor's "
                               f"own harness (sub:codex* with codex, sub:claude* with claude; opencode never)")
-    return Engine(harness, model, auth, effort, _labels(d.get("labels", []), f"{where}.labels"))
+    window = d.get("context_window")
+    if window is not None and (isinstance(window, bool) or not isinstance(window, int)
+                               or not WINDOW_MIN <= window <= WINDOW_MAX):
+        raise ConfigError(f"{where}: context_window must be an integer from {WINDOW_MIN} to {WINDOW_MAX}")
+    return Engine(harness, model, auth, effort, _labels(d.get("labels", []), f"{where}.labels"), window)
 
 
 def from_dict(d) -> SeatEngines:

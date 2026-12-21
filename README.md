@@ -256,12 +256,22 @@ office context reset [--note "..."]                # restart fresh from handover
 - **Reset (any harness), and the fallback.** A fresh start with the usual restart prompt (`handover.md` plus the
   last office.bash commands) and the note. For codex and opencode in v1, `cut` and `compact` also become a reset.
   The later native path for codex is app-server `thread/revert` plus history injection [A].
+- **Orphan forks.** A cut or compact forks the session. If that fork launch fails and the runner launches again
+  (a retry, the reset fallback, a failed compact, a failover), the first fork is never resumed again.
+  - The runner records each fork its own fork launches create in `runner-forks.json` in the seat folder, and drops
+    the entry when the launch ends ok.
+  - It deletes an unconfirmed fork's transcript once a later launch supersedes it, or at the next job start if the
+    runner died first.
+  - It never touches anything it did not record. It keeps the fork a job ends on.
+  - It deletes only a regular `<uuid>.jsonl` under the engine's own claude config dir, never through a symlink.
+  - Folders claude may keep beside a session are left alone [A].
 - **Unrecognised means give up.** Claude's transcript (`<CLAUDE_CONFIG_DIR>/projects/*/<session>.jsonl`) is
   undocumented. It is read defensively: no symlinks, no FIFOs, size caps, and any line that is not a JSON object
   makes the transcript unusable. Unknown entry types are skipped. When the transcript is unusable, `list` says "not
   available, use reset" and the runner resets.
-- **Fill.** `list` reports the newest reply's input, cache and output tokens against `OFFICE_CONTEXT_WINDOW`
-  (default 200000 [A]; set it for 1M-context models). It says where claude compacts by itself (window minus 33,000
+- **Fill.** `list` reports the newest reply's input, cache and output tokens against the engine's
+  `context_window` (an optional integer on each `[[engines]]` entry, e.g. `context_window = 1000000` for a
+  1M-context model), else `OFFICE_CONTEXT_WINDOW`, else 200000 [A]. It says where claude compacts by itself (window minus 33,000
   tokens [A], from T3) and suggests a cut or compact past 0.65 of that point (T3's background start).
 - **Trust.** The request file, `session.json` and the transcript are all seat-writable, so the runner treats them as
   untrusted. It strips NUL and control characters from the note, caps the note at 4,000 characters, accepts only

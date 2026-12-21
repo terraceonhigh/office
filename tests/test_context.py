@@ -596,3 +596,130 @@ def test_sub_login_session_points_at_the_seat_home(rig):
     assert Runner(eng, rig.seat, env=env, sleep=lambda s: None, liveness_s=20).run("do the task").status == "ok"
     info = json.loads((rig.seat / X.CTX_DIR / X.SESSION_NAME).read_text())
     assert info["config_dir"] == str(rig.seat / "home" / "claude-x") and info["session_id"] == S1
+
+
+# --- orphan forks: only the runner's own unconfirmed forks, only when superseded -----------------------------------
+
+def claude_overloaded(sid):
+    return [{"type": "system", "subtype": "init", "session_id": sid},
+            {"type": "result", "subtype": "success", "is_error": True, "session_id": sid,
+             "result": "API Error: 529 {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\"}}"}]
+
+
+def transcripts(cfg, *sids):
+    paths = {}
+    for s in sids:
+        t = T(s)
+        t.prompt("x")
+        t.say("y")
+        paths[s] = t.write(cfg)
+    return paths
+
+
+def test_retried_cut_removes_only_the_orphan_fork(rig):
+    t, ids = session_with_tools()
+    t.write(rig.cfg)
+    p = transcripts(rig.cfg, S2, S3)
+    rig.steps({"events": claude_ok(S1), "write": {REQ: req("cut", ids["r1"])}},
+              {"events": claude_overloaded(S2)},                 # the fork launch fails retryably: S2 is orphaned
+              {"events": claude_ok(S3)})                         # the retried fork launch
+    assert rig.runner().run("do the task").status == "ok"
+    ls = rig.launches()
+    assert [flags(x) for x in ls[1:]] == [{"resume": S1, "fork": True, "at": ids["r1"]}] * 2
+    assert not p[S2].exists() and p[S3].exists() and (rig.cfg / "projects" / "-seat" / f"{S1}.jsonl").exists()
+    assert X.read_forks(rig.seat) == [] and any(f"removed orphan fork {S2}" in x for x in rig.lines)
+
+
+def test_failed_compact_fork_is_removed_on_the_reset(rig):
+    t, _ = session_with_tools()
+    t.write(rig.cfg)
+    p = transcripts(rig.cfg, S2, S3)
+    rig.steps({"events": claude_ok(S1), "write": {REQ: req("compact")}},
+              {"events": [{"type": "system", "subtype": "init", "session_id": S2},
+                          {"type": "result", "subtype": "error_during_execution", "is_error": True}], "exit": 1},
+              {"events": claude_ok(S3)})
+    assert rig.runner().run("do the task").status == "ok"
+    assert not p[S2].exists() and p[S3].exists() and (rig.cfg / "projects" / "-seat" / f"{S1}.jsonl").exists()
+
+
+def test_confirmed_fork_and_the_last_fork_are_kept(rig):
+    t, ids = session_with_tools()
+    t.write(rig.cfg)
+    p = transcripts(rig.cfg, S2, S3)
+    rig.steps({"events": claude_ok(S1), "write": {REQ: req("cut", ids["r1"])}},
+              {"events": claude_overloaded(S2)}, {"events": claude_overloaded(S3)})
+    res = rig.runner(retry_max=1).run("do the task")
+    assert res.status == "exhausted"
+    assert not p[S2].exists() and p[S3].exists()                 # S3: the fork the job ended on, kept
+    assert X.read_forks(rig.seat) == []
+
+
+def test_leftover_record_from_a_dead_runner(rig, tmp_path):
+    p = transcripts(rig.cfg, S2, S3)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / f"{S3}.jsonl").write_text("{}\n")
+    (rig.cfg / "projects" / "link").symlink_to(outside)        # a symlinked project dir is never entered
+    (rig.seat / X.FORKS_NAME).write_text(json.dumps({"version": 1, "forks": [
+        {"session_id": S2, "engine": "claude/m/-/none"},          # ours: removed
+        {"session_id": S3, "engine": "claude/other/-/none"},      # not one of this seat's engines: left alone
+        {"session_id": "../../x", "engine": "claude/m/-/none"}]}))
+    rig.steps({"events": claude_ok(S1)})
+    assert rig.runner().run("do the task").status == "ok"
+    assert not p[S2].exists() and p[S3].exists() and (outside / f"{S3}.jsonl").exists()
+    assert X.read_forks(rig.seat) == []
+
+
+def test_delete_session_never_follows_symlinks(tmp_path):
+    real = tmp_path / "real"
+    transcripts(real, S2)
+    link = tmp_path / "link"
+    link.symlink_to(real)
+    assert X.delete_session(link, S2) == 0                       # symlinked config dir
+    cfg2 = tmp_path / "cfg2"
+    (cfg2).mkdir()
+    (cfg2 / "projects").symlink_to(real / "projects")            # symlinked projects dir
+    assert X.delete_session(cfg2, S2) == 0
+    cfg3 = tmp_path / "cfg3"
+    (cfg3 / "projects" / "p").mkdir(parents=True)
+    (cfg3 / "projects" / "p" / f"{S2}.jsonl").symlink_to(real / "projects" / "-seat" / f"{S2}.jsonl")
+    assert X.delete_session(cfg3, S2) == 0                       # a symlinked transcript is not a regular file
+    assert (real / "projects" / "-seat" / f"{S2}.jsonl").exists()
+    assert X.delete_session(real, "not-a-uuid") == 0
+    assert X.delete_session(real, S2) == 1 and not (real / "projects" / "-seat" / f"{S2}.jsonl").exists()
+
+
+def test_no_forks_file_without_forks(rig):
+    rig.steps({"events": claude_ok(S1)})
+    assert rig.runner().run("do the task").status == "ok"
+    assert not (rig.seat / X.FORKS_NAME).exists()
+
+
+# --- per-engine context window -------------------------------------------------------------------------------------
+
+def test_engine_context_window_config():
+    base = {"harness": "claude", "model": "m", "auth": "none"}
+    e = from_dict({"engines": [dict(base, context_window=1_000_000)]}).engines[0]
+    assert e.context_window == 1_000_000 and e.key == from_dict({"engines": [base]}).engines[0].key
+    from runner.config import ConfigError
+    for bad in (True, "200000", 10, 10 ** 9, 2.5e5):
+        with pytest.raises(ConfigError):
+            from_dict({"engines": [dict(base, context_window=bad)]})
+
+
+def test_engine_window_reaches_office_context_list(rig):
+    t, _ = session_with_tools()
+    t.write(rig.cfg)
+    rig.steps({"events": claude_ok(S1)})
+    eng = from_dict({"engines": [{"harness": "claude", "model": "m", "auth": "none", "context_window": 50_000}]})
+    env = {"PATH": f"{rig.seat.parent / 'bin'}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+           "FAKE_DIR": str(rig.seat.parent / "fake"), "CLAUDE_CONFIG_DIR": str(rig.cfg), "OFFICE_SEAT_ROOT": "/seat",
+           "HOME": str(rig.seat.parent)}
+    res = Runner(eng, rig.seat, env=env, sleep=lambda s: None, liveness_s=20).run("do the task")
+    assert res.status == "ok", res.as_dict()
+    info = json.loads((rig.seat / X.CTX_DIR / X.SESSION_NAME).read_text())
+    assert info["context_window"] == 50_000
+    r = office("list", "--json", "--seat-root", str(rig.seat), env_extra={"OFFICE_CONTEXT_WINDOW": "300000"})
+    assert r.returncode == 0, r.stderr
+    assert json.loads(r.stdout)["fill"]["window_tokens"] == 50_000      # the engine's own beats the env default
+    assert X.context_fill([], env={"OFFICE_CONTEXT_WINDOW": "300000"}, window=True)["window_tokens"] == 300000

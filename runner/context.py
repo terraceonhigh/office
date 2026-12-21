@@ -373,7 +373,14 @@ def turns(entries: list[dict]) -> list[Turn]:
     return out
 
 
-def _window_tokens(env: dict | None = None) -> int:
+def _valid_window(v) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool) and 1000 <= v <= 100_000_000
+
+
+def _window_tokens(env: dict | None = None, window=None) -> int:
+    """The engine's own context_window if set (and sane), else OFFICE_CONTEXT_WINDOW, else the default."""
+    if _valid_window(window):
+        return window
     raw = (env if env is not None else os.environ).get("OFFICE_CONTEXT_WINDOW", "")
     try:
         v = int(raw)
@@ -382,7 +389,7 @@ def _window_tokens(env: dict | None = None) -> int:
         return DEFAULT_WINDOW_TOKENS
 
 
-def context_fill(entries: list[dict], env: dict | None = None) -> dict:
+def context_fill(entries: list[dict], env: dict | None = None, window=None) -> dict:
     """Tokens in context after the newest assistant reply on the chain (its usage: input + cache read + cache write
     + output), against the window. compaction_point and advise_at follow T3's constants [A]."""
     chain = active_chain(entries) or []
@@ -397,7 +404,7 @@ def context_fill(entries: list[dict], env: dict | None = None) -> dict:
             if nums:
                 used = int(sum(nums))
                 break
-    window = _window_tokens(env)
+    window = _window_tokens(env, window)
     point = window - AUTO_COMPACT_RESERVE_TOKENS
     return {"used_tokens": used, "window_tokens": window, "compaction_point": point,
             "advise_at": int(BACKGROUND_START_RATIO * point),
@@ -544,3 +551,94 @@ def clear_request(seat_dir: Path | str) -> None:
         pass
     finally:
         os.close(fd)
+
+
+# --- forks the runner created (orphan cleanup) ---------------------------------------------------------------------
+#
+# A cut or compact launches `claude --resume S --fork-session`, which writes a new session. If that launch fails and
+# the runner launches again (retry, hung, reset fallback, failover), the first fork is an orphan nobody will resume.
+# The runner records each fork it sees created by its own fork launch (the id from that launch's system/init) in
+# FORKS_NAME, in the seat folder next to runner-state.json; drops the entry once the launch ends ok (the fork is then
+# the live session and is kept); and deletes the transcript of an unconfirmed fork when a later launch supersedes
+# it, or at the next job start if the runner died first. The fork a job ends on is kept as the record of how it ended.
+# The record is seat-writable, so a forged entry can only name a <uuid>.jsonl under the engine's own claude config
+# dir, which the seat can delete itself anyway; the directory comes from the engine config, never from the file.
+
+FORKS_NAME = "runner-forks.json"
+MAX_FORKS_BYTES = 64 << 10
+
+
+def read_forks(seat_dir: Path | str) -> list[dict]:
+    """Entries {session_id, engine}; anything malformed is skipped (an unreadable record just means no cleanup)."""
+    try:
+        fd = os.open(seat_dir, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0))
+    except OSError:
+        return []
+    try:
+        with open_regular(FORKS_NAME, MAX_FORKS_BYTES, dir_fd=fd) as f:
+            d = _strict_json(f.read(MAX_FORKS_BYTES + 1))
+    except (Unavailable, ValueError, RecursionError):
+        return []
+    finally:
+        os.close(fd)
+    if not isinstance(d, dict) or not isinstance(d.get("forks"), list):
+        return []
+    return [x for x in d["forks"] if isinstance(x, dict) and is_uuid(x.get("session_id"))
+            and isinstance(x.get("engine"), str)][:256]
+
+
+def write_forks(seat_dir: Path | str, forks: list[dict]) -> None:
+    """Atomic, through a directory fd, temp file O_EXCL|O_NOFOLLOW (a planted symlink is replaced, never written
+    through). Best effort: an error leaves the old record, which only delays cleanup."""
+    try:
+        fd = os.open(seat_dir, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0))
+    except OSError:
+        return
+    data = json.dumps({"version": 1, "forks": forks}).encode()
+    tmp = f".{FORKS_NAME}.{os.getpid()}.{os.urandom(6).hex()}"
+    try:
+        wfd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW, 0o644, dir_fd=fd)
+        with os.fdopen(wfd, "wb") as f:
+            f.write(data)
+        os.replace(tmp, FORKS_NAME, src_dir_fd=fd, dst_dir_fd=fd)
+    except OSError:
+        try:
+            os.unlink(tmp, dir_fd=fd)
+        except OSError:
+            pass
+    finally:
+        os.close(fd)
+
+
+def delete_session(config_dir: Path | str, session_id: str) -> int:
+    """Remove <config_dir>/projects/<dir>/<session_id>.jsonl, only regular files, never through a symlink (a
+    symlinked config dir, projects dir or project dir is refused). Returns how many files went. Sibling folders
+    claude may keep for a session are left alone [A]."""
+    if not is_uuid(session_id):
+        return 0
+    cfg = os.path.abspath(config_dir)
+    if os.path.realpath(cfg) != os.path.normpath(cfg):
+        return 0
+    dflags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | _NOFOLLOW
+    try:
+        pfd = os.open(os.path.join(cfg, "projects"), dflags)
+    except OSError:
+        return 0
+    name, n = f"{session_id}.jsonl", 0
+    try:
+        for sub in os.listdir(pfd):
+            try:
+                dfd = os.open(sub, dflags, dir_fd=pfd)
+            except OSError:
+                continue
+            try:
+                if stat.S_ISREG(os.stat(name, dir_fd=dfd, follow_symlinks=False).st_mode):
+                    os.unlink(name, dir_fd=dfd)
+                    n += 1
+            except OSError:
+                pass
+            finally:
+                os.close(dfd)
+    finally:
+        os.close(pfd)
+    return n

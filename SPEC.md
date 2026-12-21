@@ -214,6 +214,31 @@ to the gateway.
     - an exception or a malformed reply: 4.
 - In the seat image, `office` lives in `/usr/local/bin`. Debian's `/etc/profile` resets `PATH` in `bash -l`, so a venv bin directory would vanish.
 
+`office context` (local: no gateway, no JWT; `office_bash/cli.py` over `runner/context.py`). The seat asks; the
+runner acts after the current harness turn ends.
+
+- Commands:
+  - `office context list [--json] [--limit N]` reads `scratch/office-context/session.json` (written by the runner)
+    and that claude session's transcript. It prints, per turn: the message id, `*` if it is a safe cut point, the role,
+    approximate tokens and an 80-character printable preview. With `--json` it prints `{session_id, harness, fill,
+    turns, omitted}`. `fill` is `{used_tokens, window_tokens, compaction_point, advise_at, fill}`. `window_tokens` is
+    the engine's `context_window` (carried in `session.json`), else `OFFICE_CONTEXT_WINDOW`, else 200000 [A]. It is
+    advisory only, so a seat-forged value changes nothing but the display.
+  - `office context cut --at ID [--note TEXT]` first checks that `ID` is a safe point of the current session, then
+    records the request.
+  - `office context compact [--note TEXT]` and `office context reset [--note TEXT]` record the request.
+- A request is one file, `scratch/office-context/request.json`:
+  `{version: 1, action: cut|compact|reset, at: <lowercase UUID>|null, note, requested_at}`. A later request replaces
+  an earlier one. It is written atomically through a directory fd opened component by component with `O_NOFOLLOW`.
+- Refusals: anything but a lowercase UUID for `at`, `--at` on reset or compact, a note over 4000 characters (control
+  characters and lone surrogates are stripped first), unknown keys, duplicate keys and NaN.
+- The runner consumes the request after an ok turn. It removes the file first and applies nothing it could not
+  remove. It checks the request again against its own session id (from the harness's `system/init`, never from a seat
+  file) and applies at most `--ctx-max-ops` requests per job. A request left over at job start or failover is
+  dropped. What each action does is in section 9.
+- Exit codes: 0 recorded or listed; 1 not available (no session, not claude, unreadable transcript) or refused, with
+  nothing recorded; 64 usage.
+
 ## 3. gate: the decision API
 
 Package `gate`; stdlib only in `gate.core`, `gate.policy`, `gate.store`.
@@ -637,7 +662,8 @@ DESIGN section 9. `python -m runner check [--config FILE]` and `python -m runner
 
 - **Config.** One ordered array per seat (TOML): optional `requires = [labels]`, then `[[engines]]` with
   `harness` (claude | codex | opencode), `model`, optional `effort`, `auth` (`sub:<login-dir-name>` |
-  `key:<key-name>` | `none`) and `labels`. Labels are the sysadmin's claims; Office does not verify them.
+  `key:<key-name>` | `none`), `labels` and optional `context_window`. Labels are the sysadmin's claims; Office
+  does not verify them.
   A config path inside the seat folder is refused.
 - **Load-time checks, fail closed** (`ConfigError`, exit 2):
   - schema: unknown keys, wrong types, an empty array, a duplicate engine;
@@ -647,8 +673,31 @@ DESIGN section 9. `python -m runner check [--config FILE]` and `python -m runner
 - **Walk.** A non-blocking flock in the seat folder (second job: exit 4, nothing launched). Each job starts
   at the top and skips engines cooling down (`runner-state.json`, keyed by harness/model/effort/auth, so
   reordering keeps cooldowns; a corrupt state file is exit 2). Within a job it only moves forward.
-- **Env.** The same inherited env for every engine; only `OFFICE_ENGINE`, `OFFICE_MODEL`, `OFFICE_EFFORT`
-  and `OFFICE_EVENTS=json` are set. The harness is launched through `office-launch run` in its own session.
+- **Env.** The same inherited env for every engine. Only `OFFICE_ENGINE`, `OFFICE_MODEL`, `OFFICE_EFFORT`,
+  `OFFICE_EVENTS=json` and `OFFICE_AUTH` are set, plus `OFFICE_RESUME`, `OFFICE_FORK` and `OFFICE_RESUME_AT` for a
+  claude context request (UUID-checked again by office-launch). Inherited copies of all of these are dropped. The
+  harness is launched through `office-launch run` in its own session.
+- **Context requests** (section 2, `office context`):
+  - cut: `--resume S --fork-session --resume-session-at ID`, at a checked safe point;
+  - compact: a `/compact` on a fork taken at the newest safe point, then `--resume` on the fork;
+  - reset: a fresh start from `handover.md`.
+
+  A refused request resumes the same session with a line saying why. A failed resume falls back to a reset, once.
+  codex and opencode always reset.
+- **Forks the runner created.**
+  - When a fork launch's `system/init` shows a new session id, the runner records it in `runner-forks.json` in the
+    seat folder before the launch ends.
+  - If the launch ends ok, the entry is dropped: that fork is now the live session, and it is kept.
+  - An unconfirmed fork is deleted when a later launch in the job supersedes it (retry, hung retry, reset fallback,
+    failed compact, failover). It is also deleted at the next job start if the runner died first.
+  - The fork the job ends on is kept as the record of how it ended.
+  - Deletion removes only `<claude config dir>/projects/<dir>/<uuid>.jsonl`, where the config dir is derived from
+    the engine config, never from the record. It is never done through a symlink (config dir, projects dir, project
+    dir or the file itself).
+  - The record is seat-writable. A forged entry can only name a transcript under the seat's own claude config dir,
+    which the seat could delete itself.
+- **Engine `context_window`** (optional integer, 1000 to 100M): the window `office context list` measures against.
+  It is not part of the engine key, so adding it keeps cooldowns.
 - **Restart prompt.** After a failover the prompt is prefixed with `handover.md` and the last
   `--context-lines` office.bash commands, wrapped as "context, not a new instruction". NUL is stripped.
 - **Classifier** (`runner/classify.py`): rule tables over JSON events, stderr and exit code; the first
