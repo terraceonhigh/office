@@ -5,7 +5,7 @@ Status: spec, 21 Dec 2026. Source of scope: `docs/V1-SCOPE.md` (what we build) a
 assumed and not verified; everything else was checked against upstream source or docs on 21 Dec 2026.
 
 The tests in `tests/` encode the invariants in section 7 and the runner and keyproxy rules in sections
-9 and 10. All of them pass (337 on 21 Dec 2026). A component is done when its pytest command (section 8)
+9 and 10. All of them pass (549 on 21 Dec 2026). A component is done when its pytest command (section 8)
 passes.
 
 ## 0. What was verified
@@ -743,7 +743,7 @@ DESIGN section 9. `python -m runner check [--config FILE]` and `python -m runner
   + 120 when that is larger. An uncaught exception in the runner exits 70 (internal), never 1. Detail text is passed through `classify.redact()` before it reaches the state file,
   the announce line or the JSON result.
 - **Known deviations** (decisions pending): `auth` is a load-time check only, with no per-engine login dir
-  at runtime; an unexplained crash, including death by signal, is task, not failover as DESIGN says.
+  at runtime. (A harness that dies by a signal is class crash and fails over at once, as DESIGN says.)
 
 ## 10. keyproxy
 

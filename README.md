@@ -203,8 +203,8 @@ Two deviations to know about:
 
 - `auth` is checked at load time only. Nothing picks a login dir per engine at runtime, so a `key:` and a `sub:`
   engine of the same harness launch identically, with whatever login is in `/seat/home`.
-- DESIGN section 9 says a crash fails over. The runner classes an unexplained crash, including death by signal
-  (OOM, SIGSEGV), as task and stops. That is an open decision.
+- (Resolved: a harness that dies by a signal, such as OOM or SIGSEGV, is class crash and fails over at once with
+  no retry or cooldown, as DESIGN section 9 says.)
 
 **keyproxy: keys outside the seat.** `keyproxy/` is a stdlib reverse proxy with one instance and one config per seat.
 The harness talks plain HTTP to a route on it (`http://127.0.0.1:9081/openrouter/v1`). keyproxy strips every
