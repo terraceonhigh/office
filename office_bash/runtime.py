@@ -33,7 +33,8 @@ DESCRIPTION = (
     "Run a bash command (bash -lc) in the seat folder. Returns combined stdout+stderr and the exit code; the process "
     "group is killed after timeout_s seconds (default 120). For a job that should keep running, start it detached and "
     "log to a file: nohup CMD > LOG 2>&1 &  then read LOG later. `office` on PATH reaches the gateway: office tools; "
-    "office call TOOL --args JSON [--wait S]."
+    "office call TOOL --args JSON [--wait S]. This seat caps any one call (often 900 s); a call asking for more is refused, "
+    "so detach long work. `--wait S` waits inside the command, so give the call a timeout_s above S + 30."
 )
 
 TOOL_SPEC: dict[str, Any] = {
@@ -185,13 +186,17 @@ def _append_log(log_dir: Path, entry: dict) -> None:
 def run_bash(command: str, *, seat_root: Path, timeout_s: int | float | str | None = None,
              cwd: str | None = None, log_dir: Path | None = None,
              default_timeout_s: int = 120, max_chars: int = 40000,
-             env_policy: dict | None = None) -> BashResult:
+             env_policy: dict | None = None, max_timeout_s: int = MAX_TIMEOUT_S) -> BashResult:
     # ---- validate everything before touching disk or spawning ---- #
     if not isinstance(command, str) or not command.strip():
         raise BashError("bash: command must be a non-empty string; nothing was run")
     if "\x00" in command:
         raise BashError("bash: command contains a NUL byte; nothing was run")
     timeout = parse_timeout(default_timeout_s if timeout_s is None else timeout_s)
+    ceiling = parse_timeout(max_timeout_s, "max_timeout_s")
+    if timeout > ceiling:                # seat policy: no single call may hold the agent longer than this
+        raise BashError(f"bash: timeout_s {timeout} is over this seat's limit of {ceiling}s; nothing was run. "
+                        "For longer work, start it detached (nohup CMD > LOG 2>&1 &) and check LOG in later calls.")
     if isinstance(max_chars, bool) or not isinstance(max_chars, int) or max_chars < 0:
         raise BashError("bash: max_chars must be a non-negative integer; nothing was run")
     try:

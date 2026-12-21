@@ -57,6 +57,8 @@ claude)
     static_root_check
     cfg=$here/mcp/claude-office.json
     [ -r "$cfg" ] || die "missing $cfg"
+    # Harness-side backstop: an MCP call that outlives the seat ceiling (+60 s) errors out instead of hanging.
+    export MCP_TOOL_TIMEOUT=$(( (${OFFICE_BASH_MAX_TIMEOUT_S:-900} + 60) * 1000 ))
     set -- claude -p --model "$model" --tools "" --strict-mcp-config --mcp-config "$cfg" \
         --allowedTools mcp__office__bash --permission-mode dontAsk
     ;;
@@ -66,7 +68,8 @@ codex)
     set -- codex exec -m "$model" -s read-only \
         -c 'mcp_servers.office.command="python3"' \
         -c "mcp_servers.office.args=$args_json" \
-        -c 'mcp_servers.office.default_tools_approval_mode="approve"'
+        -c 'mcp_servers.office.default_tools_approval_mode="approve"' \
+        -c "mcp_servers.office.tool_timeout_sec=$(( ${OFFICE_BASH_MAX_TIMEOUT_S:-900} + 60 ))"
     [ -z "$effort" ] || set -- "$@" -c "model_reasoning_effort=\"$effort\""
     ;;
 opencode)

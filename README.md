@@ -125,3 +125,9 @@ The boundary is the walls around the seat, not anything inside it:
   - that no client or gateway adds `_meta` keys other than `progressToken` (the gate denies any other);
   - the opencode flags;
   - the egress hosts that subscription logins need.
+
+## No hangs
+A stuck command can never stall a seat indefinitely. There are three layers:
+1. **Per call:** `office.bash` kills the command's process group at the model-set `timeout_s`. The seat ceiling `OFFICE_BASH_MAX_TIMEOUT_S` (default 900 s) refuses any call that asks for longer, and nothing runs. Long work is detached (`nohup CMD > LOG 2>&1 &`) and checked in later calls.
+2. **Harness backstop:** the launchers set the harness's own MCP tool timeout to the ceiling + 60 s (Claude `MCP_TOOL_TIMEOUT`, Codex `mcp_servers.office.tool_timeout_sec`). So even a wedged server returns an error to the model instead of blocking the turn.
+3. **Seat:** the container's health check and `Restart=` restart a seat that stops making progress. The seat resumes from its `handover.md`.

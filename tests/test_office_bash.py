@@ -421,3 +421,26 @@ def test_cli_enforces_the_total_deadline_against_a_trickling_gateway(monkeypatch
     with pytest.raises(cli.TransportError):
         gw._post({"jsonrpc": "2.0", "id": 1, "method": "ping"})
     assert calls["reads"] <= 31
+
+
+# ---- seat ceiling: no single call may hold the agent indefinitely ----------------------------------------------- #
+def test_timeout_over_seat_ceiling_is_refused_and_nothing_runs(seat):
+    from office_bash.runtime import BashError, run_bash
+    marker = seat / "ran.txt"
+    with pytest.raises(BashError) as e:
+        run_bash(f"touch {marker}", seat_root=seat, timeout_s=901, max_timeout_s=900)
+    assert "over this seat's limit" in str(e.value) and "nohup" in str(e.value)
+    assert not marker.exists()
+
+
+def test_timeout_at_ceiling_runs(seat):
+    from office_bash.runtime import BashError, run_bash
+    r = run_bash("echo ok", seat_root=seat, timeout_s=900, max_timeout_s=900)
+    assert r.exit_code == 0 and "ok" in r.text
+
+
+def test_server_rejects_default_over_ceiling(seat):
+    from office_bash.runtime import BashError, run_bash
+    from office_bash.server import Server
+    with pytest.raises(BashError):
+        Server(seat, default_timeout_s=1000, max_timeout_s=900)

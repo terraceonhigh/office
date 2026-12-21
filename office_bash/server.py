@@ -31,10 +31,14 @@ def _tool_error(text: str) -> dict:
 
 
 class Server:
-    def __init__(self, seat_root: Path, log_dir: Path | None = None, default_timeout_s: int = 120):
+    def __init__(self, seat_root: Path, log_dir: Path | None = None, default_timeout_s: int = 120,
+                 max_timeout_s: int = 900):
         self.seat_root = Path(seat_root)
         self.log_dir = Path(log_dir) if log_dir is not None else None
+        self.max_timeout_s = parse_timeout(max_timeout_s, "max_timeout_s")
         self.default_timeout_s = parse_timeout(default_timeout_s, "default_timeout_s")
+        if self.default_timeout_s > self.max_timeout_s:
+            raise BashError(f"default_timeout_s {self.default_timeout_s} is over max_timeout_s {self.max_timeout_s}")
 
     def handle(self, message: dict) -> dict | None:
         if not isinstance(message, dict) or message.get("jsonrpc") != "2.0" or not isinstance(message.get("method"), str):
@@ -85,7 +89,8 @@ class Server:
             return _tool_error("bash: cwd must be a string; nothing was run")
         try:
             r = run_bash(args["command"], seat_root=self.seat_root, timeout_s=args.get("timeout_s"), cwd=cwd,
-                         log_dir=self.log_dir, default_timeout_s=self.default_timeout_s)
+                         log_dir=self.log_dir, default_timeout_s=self.default_timeout_s,
+                         max_timeout_s=self.max_timeout_s)
         except BashError as exc:
             return _tool_error(str(exc))
         return {"content": [{"type": "text", "text": r.text}], "isError": bool(r.killed or r.exit_code != 0)}
@@ -96,12 +101,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--seat-root", required=True)
     ap.add_argument("--log-dir")
     ap.add_argument("--default-timeout-s", default=os.environ.get("OFFICE_BASH_TIMEOUT_S") or 120)
+    # Seat ceiling (no hangs): no single call may block the agent longer than this; longer work must be detached.
+    ap.add_argument("--max-timeout-s", default=os.environ.get("OFFICE_BASH_MAX_TIMEOUT_S") or 900)
     a = ap.parse_args(argv)
     if not os.path.isdir(a.seat_root):
         print(f"office_bash.server: --seat-root {a.seat_root} is not a directory", file=sys.stderr)
         return 2
     try:
-        srv = Server(Path(a.seat_root), Path(a.log_dir) if a.log_dir else None, a.default_timeout_s)
+        srv = Server(Path(a.seat_root), Path(a.log_dir) if a.log_dir else None, a.default_timeout_s, a.max_timeout_s)
     except BashError as exc:
         print(f"office_bash.server: {exc}", file=sys.stderr)
         return 2
