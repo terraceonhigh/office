@@ -215,6 +215,21 @@ keys that turn opencode's built-ins off have not been checked against an install
 schema generations. Until someone checks that the config loads and that a built-in tool is refused, the
 "built-ins off" guarantee for opencode seats is unproven. See `launchers/opencode/README.md`.
 
+**[A] Still to check (21 Dec 2026), before any opencode seat runs.** The provider block may use the wrong keys:
+`office.json` has `providers.openrouter.settings.{baseURL,apiKey}`, while other opencode releases use
+`provider.openrouter.options.{baseURL,apiKey}` (singular `provider`, `options`). Neither shape could be confirmed
+here: no opencode binary, no real opencode config on disk, and `https://opencode.ai/config.json` was not reachable.
+So the file was left as it is. With the opencode release the seat image actually installs:
+
+1. Validate `office.json` against that release's `$schema` (`https://opencode.ai/config.json`), or run
+   `OPENCODE_CONFIG=launchers/opencode/office.json opencode debug config` [A: subcommand name] and confirm it loads
+   with no unknown-key warning.
+2. Confirm which provider shape it reads: point `baseURL` at a loopback listener and check that the request arrives
+   there, with no `OPENROUTER_API_KEY` in the env. If the singular `provider`/`options` form is the one read, move
+   the block there and update `tests/test_launchers.py`.
+3. Confirm that built-ins are off: ask it to run a built-in shell or edit tool and check that it is refused, then
+   move `tools`/`permission` to whatever keys that release documents.
+
 ## What v1 does NOT do
 
 - Not built in v1:
