@@ -64,6 +64,7 @@ _COURT = {"name", "jurisdiction", "bench", "panel_size", "quorum", "powers", "bi
 POWERS = ("deny", "leave", "precedent", "overturn_deny", "lift_absolute")
 BINDING = ("human", "any")
 AUTONOMY_ACK = "no human review; I accept the consequences"
+AMENDMENT = "amendment"         # reserved class: constitutional amendment cases (constitution/amend.py)
 SELECTOR_RE = re.compile(r"(role:(principal|sysadmin))|(justice:[A-Za-z0-9*?._-]{1,64})|"
                          r"([A-Za-z0-9][A-Za-z0-9._@+-]{0,127})")
 _IDENT = {"id", "kind", "tags", "lineage", "tier"}
@@ -240,7 +241,9 @@ class Bench:
                                             re.fullmatch(r"[^\s]+", j)) for j in jur):
                 raise BenchError(f"{where}.jurisdiction: a non-empty list of 'target.tool' globs or class:<name>")
             for j in jur:
-                if j.startswith("class:") and j[6:] not in {k["name"] for k in self.classes} | {"default"}:
+                # class:amendment is reserved: the constitution's amendment cases (constitution/amend.py). No call
+                # is ever classified as it, so a court listing it hears no seat's calls through that entry.
+                if j.startswith("class:") and j[6:] not in {k["name"] for k in self.classes} | {"default", AMENDMENT}:
                     raise BenchError(f"{where}.jurisdiction: unknown class {j[6:]!r}")
             sel = t.get("bench")
             if not isinstance(sel, list) or not sel or not all(isinstance(s, str) and SELECTOR_RE.fullmatch(s)
@@ -404,6 +407,8 @@ class Bench:
         if not isinstance(c, dict) or set(c) - _CLASS or not isinstance(c.get("name"), str) \
                 or not ID_RE.fullmatch(c["name"]):
             raise BenchError(f"{where}: needs a name; keys {sorted(_CLASS)}")
+        if c["name"] == AMENDMENT:
+            raise BenchError(f"{where}.name: {c['name']!r} is reserved")
         tools = c.get("tools")
         if not isinstance(tools, list) or not tools or not all(isinstance(t, str) and "." in t for t in tools):
             raise BenchError(f"{where}.tools: a non-empty list of 'target.tool' globs")

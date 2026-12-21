@@ -1,0 +1,239 @@
+# office.toml: the whole office in one declarative file (README "Constitution and generations", SPEC 3.8).
+#
+#   python -m constitution check office.toml      render and check everything, write nothing
+#   python -m constitution build office.toml      render into the next generations/<n>/, signed
+#
+# It renders exactly the hand-written pieces: policies/<seat>.toml, bench.toml, agentgateway.json (its
+# mcpAuthorization rules come from the seats), engines/<seat>.toml, tickets.toml, briefs/<seat>.md. Each piece is
+# checked by its own loader, and the gateway config by deploy.check_config with the bench. Without an office.toml
+# the hand-written files keep working as before.
+
+# ---- the constitution ---------------------------------------------------------------------------------------------
+# Who may change this file, and how. A switch to another generation is an amendment case before amendment_court
+# (ordinary) or entrenched_court (entrenched), decided by the constitution IN FORCE, never by the proposal's own.
+# Entrenched, always: this [constitution] table, the resolved sovereignty (sovereign members, every role:principal
+# or role:sysadmin identity, the amendment courts' resolved members), autonomy_acknowledged, and the amendment
+# courts' own [[courts]] entries. Add more with `entrenched`.
+[constitution]
+amendment_court = "assembly"
+ordinary_quorum = "majority"          # of the court's binding members; or an integer; or a fraction "a/b"
+entrenched_court = "assembly"
+entrenched_quorum = "2/3"             # a supermajority; never less than a majority or the court's own quorum
+entrenched = ["seats.*.caps", "gateway"]
+root_key = "ed25519:d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"  # REPLACE: your offline key
+agents_may_amend = "none"             # none | ordinary | all (anything but none needs autonomy_acknowledged)
+ttl_s = 604800                        # an open amendment expires (refused) after a week
+ruling_ttl_s = 604800                 # a granted amendment must be switched to within a week
+
+[constitution.sovereign]
+members = ["principal", "cfo"]        # entrenched changes also need this quorum among these members' ayes
+quorum = 1
+
+# ---- the bench: identities and the court graph (rendered to bench.toml; SPEC 3.7) ---------------------------------
+[court]
+petition_min_reason = 40
+max_open_per_seat = 20
+
+[[courts]]
+name = "trial"                        # first instance for every call: one domain justice
+jurisdiction = ["*"]
+bench = ["justice:chat", "justice:mail", "justice:host"]
+panel_size = 1
+powers = ["deny", "leave", "precedent"]
+
+[[courts]]
+name = "assembly"                     # hears amendments only (class:amendment is reserved; no call is classed so)
+jurisdiction = ["class:amendment"]
+bench = ["principal", "cfo", "general-counsel"]
+panel_size = "all"
+quorum = "majority"
+powers = ["deny"]
+binding = "human"
+
+[conflicts]
+researcher = ["team-lead"]
+
+[[identities]]
+id = "principal"
+kind = "human"
+tags = ["role:principal"]
+
+[[identities]]
+id = "cfo"
+kind = "human"
+tags = ["justice:pay"]
+
+[[identities]]
+id = "general-counsel"
+kind = "human"
+tags = []
+
+[[identities]]
+id = "registry"
+kind = "human"
+tags = ["role:sysadmin", "justice:host", "justice:infra"]
+
+[[identities]]
+id = "privacy-officer"
+kind = "human"
+tags = ["justice:mail", "justice:crm"]
+
+[[identities]]
+id = "team-lead"
+kind = "human"
+tags = ["justice:chat", "justice:mail"]
+
+[[identities]]
+id = "comms-owner"
+kind = "human"
+tags = ["justice:chat"]
+
+# ---- seats ----------------------------------------------------------------------------------------------------------
+[seats.researcher]
+brief = "briefs/researcher.md"        # relative to this file; copied into the generation
+attrs = ["python", "docs"]            # ticket routing
+sponsor = "alice@example.org"         # the policy (rendered to policies/researcher.toml; SPEC 3.3)
+approval_ttl_s = 3600
+pending_ttl_s = 86400
+requires = ["zdr"]                    # the engine array (rendered to engines/researcher.toml; SPEC 9)
+
+[[seats.researcher.engines]]
+harness = "codex"
+model = "gpt-6-sol"
+effort = "low"
+auth = "sub:codex-main"
+labels = ["zdr"]
+
+[[seats.researcher.engines]]
+harness = "opencode"
+model = "openrouter/example/model"
+auth = "key:openrouter"
+labels = ["zdr"]
+
+[[seats.researcher.tools]]
+target = "chat"
+name = "read_messages"
+mode = "allow"
+
+[[seats.researcher.tools]]
+target = "chat"
+name = "send_message"
+mode = "ask"
+  [seats.researcher.tools.args.channel]
+  allow = ["#lab", "#ops"]
+  [seats.researcher.tools.args.text]
+  max_len = 4000
+
+[[seats.researcher.tools]]
+target = "mail"
+name = "send"
+mode = "ask"
+strict_args = true
+  [seats.researcher.tools.args.to]
+  allow_pattern = '^[a-z0-9._-]+@example\.org$'
+  max_len = 254
+  [seats.researcher.tools.args.subject]
+  max_len = 200
+  [seats.researcher.tools.args.body]
+  max_len = 20000
+
+[[seats.researcher.tools]]
+target = "host"
+name = "shell"
+mode = "deny"
+
+[[seats.researcher.caps]]
+name = "chat-rate"
+tools = ["chat.send_message"]
+count_max = 20
+window_s = 3600
+
+[seats.researcher.tickets]            # the adapter's [[seats]] entry; engines defaults to <deploy.current>/engines/
+seat_dir = "/srv/office/seats/researcher"
+jwt_file = "/etc/office/seats/researcher.jwt"
+runner = ["podman", "exec", "seat-researcher", "office-runner"]
+runner_config = "/run/office/engines.toml"
+runner_seat_dir = "/seat"
+state_dir = "/srv/office/runner-state/researcher"
+runner_state_dir = "/run/office-runner"
+
+# ---- the gateway (rendered to agentgateway.json; mcpAuthorization.rules come from the seats) -----------------------
+[gateway.config]
+adminAddr = "127.0.0.1:15000"
+statsAddr = "127.0.0.1:15020"
+readinessAddr = "127.0.0.1:15021"
+tracing = { otlpEndpoint = "http://otel-collector:4317", otlpProtocol = "grpc" }
+
+[gateway.gateways.office]
+port = 3000
+bindAddress = "0.0.0.0"
+
+[gateway.mcp]
+gateways = "office"
+prefixMode = "always"
+failureMode = "failClosed"
+
+[gateway.mcp.policies.jwtAuth]
+mode = "strict"
+issuer = "office"
+audiences = ["office-gateway"]
+jwks = { file = "/etc/office/jwks.json" }
+
+[[gateway.mcp.policies.mcpGuardrails.processors]]
+kind = "remote"
+host = "127.0.0.1:9070"
+failureMode = "failClosed"
+methods = { "tools/call" = "request" }
+metadata = { actor = "jwt.sub", subject = "jwt.office_subject" }
+
+[[gateway.mcp.targets]]
+name = "chat"
+mcp = { host = "http://127.0.0.1:7101/mcp" }
+
+[[gateway.mcp.targets]]
+name = "mail"
+mcp = { host = "http://127.0.0.1:7102/mcp" }
+
+[[gateway.mcp.targets]]
+name = "host"
+mcp = { host = "http://127.0.0.1:7103/mcp" }
+
+[[gateway.mcp.targets]]
+name = "office"
+mcp = { host = "http://127.0.0.1:9071/mcp" }
+
+# ---- the ticket adapter (rendered to tickets.toml; its [[seats]] come from [seats.<name>.tickets]) ----------------
+[tickets]
+listen = "127.0.0.1:9090"
+secret_file = "/etc/office/tickets/webhook.secret"
+state_dir = "/var/lib/office/tickets"
+default_data_class = "confidential"
+
+[tickets.dispatchers]
+users = ["jira:5b10a2844c20165700ede21g"]
+groups = ["jira:agent-dispatchers"]
+
+[tickets.data_classes]
+public = []
+internal = ["zdr", "onprem"]
+confidential = ["zdr", "onprem"]
+
+[tickets.gateway]
+office = ["office"]
+url = "http://office-gateway:3000/mcp"
+jwt_file = "/etc/office/seats/tickets.jwt"
+
+[tickets.tools]
+ticket = "jira_get_issue"
+comment = "jira_add_comment"
+transition = "jira_transition"
+labels = "jira_edit_labels"
+
+# ---- deployment: where `current` is reachable, and what a switch reloads (argv, no shell; [A], see README) ---------
+[deploy]
+current = "/var/lib/office/generations/current"
+
+[deploy.reload]
+gateway = ["systemctl", "--user", "restart", "office-agentgateway.service"]
+seat = ["systemctl", "--user", "restart", "seat@{seat}.service"]
+tickets = ["systemctl", "--user", "restart", "office-tickets.service"]

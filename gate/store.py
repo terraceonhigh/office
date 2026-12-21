@@ -141,6 +141,50 @@ CREATE TABLE IF NOT EXISTS lifts (
   closed_by       TEXT
 );
 CREATE INDEX IF NOT EXISTS lifts_key ON lifts(actor, request_hash, policy_version, status);
+-- constitution (constitution/amend.py): amendment cases, generation switches, used root-statement nonces.
+-- Votes and filings are court_events rows whose case_id is the amendment_id.
+CREATE TABLE IF NOT EXISTS amendments (
+  amendment_id    TEXT PRIMARY KEY,
+  from_gen        INTEGER,                -- the generation in force when filed
+  from_hash       TEXT,                   -- its manifest hash
+  to_gen          INTEGER NOT NULL,
+  to_hash         TEXT NOT NULL,          -- the target's manifest hash: votes and the ruling name it
+  kind            TEXT NOT NULL CHECK (kind IN ('ordinary','entrenched')),
+  court           TEXT NOT NULL,
+  members_json    TEXT NOT NULL,          -- binding voters (identity ids)
+  advisory_json   TEXT NOT NULL,          -- members who may only give an opinion
+  excluded_json   TEXT NOT NULL,          -- members kept off this case (an agent whose own seat it changes)
+  quorum          INTEGER NOT NULL,
+  sovereign_json  TEXT NOT NULL,          -- entrenched: the sovereign members whose ayes are counted separately
+  sovereign_quorum INTEGER NOT NULL,      -- 0 for an ordinary amendment
+  diff_json       TEXT NOT NULL,
+  proposer        TEXT NOT NULL,
+  filing_text     TEXT,
+  status          TEXT NOT NULL CHECK (status IN
+                    ('open','granted','refused','expired','stale','enacted','no_bench')),
+  created_at      REAL NOT NULL,
+  deadline        REAL NOT NULL,
+  decided_at      REAL,
+  ruling_json     TEXT,                   -- canonical signed body of a grant
+  ruling_sig      TEXT,                   -- HMAC-SHA256(gate key, ruling_json)
+  enacted_at      REAL
+);
+CREATE TABLE IF NOT EXISTS generation_switches (
+  switch_id       INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts              REAL NOT NULL,
+  from_gen        INTEGER,
+  from_hash       TEXT,
+  to_gen          INTEGER NOT NULL,
+  to_hash         TEXT NOT NULL,
+  how             TEXT NOT NULL CHECK (how IN ('genesis','amendment','break-glass')),
+  ref             TEXT,                   -- the amendment id, or the root statement's sha256
+  by              TEXT
+);
+CREATE TABLE IF NOT EXISTS root_nonces (
+  nonce           TEXT PRIMARY KEY,
+  used_at         REAL NOT NULL,
+  statement_sha256 TEXT NOT NULL
+);
 """
 
 # Columns added after the first deployment (21 Dec 2026); added in place to an existing file.
@@ -270,7 +314,8 @@ class Store:
 
     # -- court (read views for the CLIs; writes go through gate.court inside Gate transactions) --------------- #
     def rows(self, table: str, where: str = "", params=(), order: str = "rowid") -> list[dict]:
-        if table not in ("warrants", "cases", "court_events", "precedents", "approvals", "audit", "lifts"):
+        if table not in ("warrants", "cases", "court_events", "precedents", "approvals", "audit", "lifts",
+                         "amendments", "generation_switches"):
             raise ValueError(f"unknown table {table!r}")
         return self._read(f"SELECT * FROM {table}" + (f" WHERE {where}" if where else "") + f" ORDER BY {order}",
                           params)
