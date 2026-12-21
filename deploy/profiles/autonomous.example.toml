@@ -1,0 +1,54 @@
+# FULLY AUTONOMOUS MODE (not recommended). A bench with no human anywhere: agent seats judge at every court, their
+# votes bind, and an agent supreme bench can lift absolute deny entries. For sandboxes and demonstrations of how far
+# the court graph can be configured; do not point it at tools that matter. See README "Fully autonomous mode".
+#
+# The bench refuses to load without the acknowledgement below, exactly as written. With it, the gate logs a loud
+# warning at start-up and every audit row decided without a human carries autonomous = 1.
+autonomy_acknowledged = "no human review; I accept the consequences"
+
+[court]
+petition_min_reason = 20
+max_open_per_seat = 20
+principal_fallback = false        # no human to fall back to
+
+# Trial: one agent judge; it can refuse or grant ask-list calls, and refer an absolute-deny petition up.
+# A timeout escalates to the agent supreme bench, never to a human.
+[[courts]]
+name = "trial"
+jurisdiction = ["*"]
+bench = ["justice:*"]
+panel_size = 1
+binding = "any"
+powers = ["deny", "leave", "precedent"]
+appeals_to = "supreme"
+ttl_s = 3600
+on_timeout = "escalate"
+
+# Supreme: every agent justice (except the requester and its lineage) sits; a strict majority decides. It holds the
+# power to lift absolute deny entries, one exact request at a time (one-time leave; no precedent, no cap override).
+# A timeout there denies.
+[[courts]]
+name = "supreme"
+jurisdiction = ["*"]
+bench = ["justice:*"]
+panel_size = "all"
+quorum = "majority"
+binding = "any"
+powers = ["deny", "leave", "precedent", "overturn_deny", "lift_absolute"]
+ttl_s = 86400
+on_timeout = "deny"
+
+[[identities]]
+id = "judge-a"
+kind = "agent"
+tags = ["justice:*"]
+
+[[identities]]
+id = "judge-b"
+kind = "agent"
+tags = ["justice:*"]
+
+[[identities]]
+id = "judge-c"
+kind = "agent"
+tags = ["justice:*"]

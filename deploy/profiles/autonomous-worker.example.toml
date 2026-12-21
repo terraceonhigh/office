@@ -1,0 +1,21 @@
+# The seat policy that goes with autonomous.example.toml (install as <policy dir>/worker.toml). host.shell stays an
+# absolute deny entry: in fully autonomous mode the agent supreme bench can still lift it for one exact call.
+seat = "worker"
+sponsor = "judge-a"
+approval_ttl_s = 3600
+pending_ttl_s = 86400
+
+[[tools]]
+target = "chat"
+name = "read_messages"
+mode = "allow"
+
+[[tools]]
+target = "chat"
+name = "send_message"
+mode = "ask"
+
+[[tools]]
+target = "host"
+name = "shell"
+mode = "deny"

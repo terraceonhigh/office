@@ -1,7 +1,10 @@
 """`office policy check` for v1: an agentgateway config must keep every seat's forbidden tools forbidden and the
 gate fail-closed (SPEC section 4, invariants 1, 7, 9). Stdlib only.
 
-    python -m deploy.check_config CONFIG.json POLICY_DIR      # exit 0 if clean, 1 on problems (printed), 2 usage
+    python -m deploy.check_config CONFIG.json POLICY_DIR [BENCH.toml]   # exit 0 clean, 1 problems (printed), 2 usage
+
+With a bench file: its courts must cover every ask-list and appealable deny entry, and where a court may lift absolute
+deny entries the rules also carry one call-only rule per (seat, target) for them (LIFT_MARK, below).
 
 check() returns a list of problems; empty means the config passed. It is deliberately strict: anything it does
 not recognise as safe is a problem, because a missed problem here means a seat can reach a tool it shouldn't.
@@ -20,6 +23,8 @@ import json
 import sys
 from pathlib import Path
 
+from gate.bench import BenchError, load_bench
+from gate.court import LIFT_MARK
 from gate.policy import Policy, PolicyError
 
 GATE_HOST = "127.0.0.1:9070"             # the default; any loopback ip:port is accepted
@@ -48,11 +53,17 @@ def _q(s: str) -> str:
     return json.dumps(s, ensure_ascii=False)        # a CEL string literal (JSON escaping is valid CEL escaping)
 
 
-def cel_rules(policies: dict) -> list[str]:
+def cel_rules(policies: dict, bench=None) -> list[str]:
     """One mcpAuthorization rule per (seat, target): the tools with mode allow or gate (ask), plus appealable deny
     entries (a court can lift one, so the gateway must be able to route it; the gate still refuses it until then).
     Absolute deny entries and unlisted tools are absent. The reserved `office` target needs no rule: the gate answers
-    those calls before the rules run."""
+    those calls before the rules run.
+
+    With a bench where some court may lift absolute deny entries (invariant 20), each seat's absolute entries also get
+    a call-only rule per target that requires the guardrail metadata LIFT_MARK. Only the gate sets it, only on the
+    Pass of a lifted call, and agentgateway runs the guardrail before these rules; tools/list runs no guardrail, so
+    the rule is false there and the tool stays hidden (checked live, tests/test_live_agentgateway.py). Without such a
+    bench the output is exactly as before."""
     rules = []
     for seat in sorted(policies):
         pol = policies[seat]
@@ -63,7 +74,21 @@ def cel_rules(policies: dict) -> list[str]:
         for target in sorted(by_target):
             names = ", ".join(_q(n) for n in sorted(by_target[target]))
             rules.append(f"jwt.sub == {_q(pol.seat)} && mcp.tool.target == {_q(target)} && mcp.tool.name in [{names}]")
+    if bench is not None and bench.lifts_absolute:
+        for seat in sorted(policies):
+            pol = policies[seat]
+            by_target = {}
+            for r in pol.tools:
+                if r.mode == "deny" and not r.appealable:
+                    by_target.setdefault(r.target, set()).add(r.name)
+            for target in sorted(by_target):
+                names = ", ".join(_q(n) for n in sorted(by_target[target]))
+                rules.append(f"jwt.sub == {_q(pol.seat)} && mcp.tool.target == {_q(target)} && mcp.tool.name in "
+                             f"[{names}] && {LIFT_CEL}")
     return rules
+
+
+LIFT_CEL = f"mcpGuardrails.{LIFT_MARK} != \"\""
 
 
 def _get(d, *path):
@@ -74,16 +99,18 @@ def _get(d, *path):
     return d
 
 
-def check(config: dict, policies: dict) -> list[str]:
+def check(config: dict, policies: dict, bench=None) -> list[str]:
     problems: list[str] = []
     try:
-        _check(config, policies, problems)
+        _check(config, policies, problems, bench)
+        if bench is not None:
+            problems.extend(f"bench: {u}" for u in bench.uncovered(policies))
     except Exception as e:  # noqa: BLE001 - a config the checker can't read is not a safe config
         problems.append(f"config unreadable: {type(e).__name__}: {e}")
     return problems
 
 
-def _check(config, policies, problems: list[str]) -> None:
+def _check(config, policies, problems: list[str], bench=None) -> None:
     for seat, pol in policies.items():
         if pol.seat != seat:
             problems.append(f"policy for {seat!r} names seat {pol.seat!r}")
@@ -143,7 +170,7 @@ def _check(config, policies, problems: list[str]) -> None:
     else:
         if not all(isinstance(r, str) for r in rules):
             problems.append("mcp.policies.mcpAuthorization.rules: every rule must be a plain CEL string")
-        want = set(cel_rules(policies))
+        want = set(cel_rules(policies, bench))
         have = {r for r in rules if isinstance(r, str)}
         for r in sorted(have - want):
             problems.append(f"mcpAuthorization rule not implied by any seat policy: {r}")
@@ -216,23 +243,26 @@ def load_policies(directory) -> dict:
 
 def main(argv=None) -> int:
     argv = sys.argv[1:] if argv is None else argv
-    if len(argv) != 2:
-        print("usage: python -m deploy.check_config CONFIG.json POLICY_DIR", file=sys.stderr)
+    if len(argv) not in (2, 3):
+        print("usage: python -m deploy.check_config CONFIG.json POLICY_DIR [BENCH.toml]", file=sys.stderr)
         return 2
     try:
         config = json.loads(Path(argv[0]).read_text(encoding="utf-8"))
         policies = load_policies(argv[1])
-    except (OSError, ValueError, PolicyError) as e:
+        bench = load_bench(argv[2]) if len(argv) == 3 else None
+    except (OSError, ValueError, PolicyError, BenchError) as e:
         print(f"check_config: {type(e).__name__}: {e}", file=sys.stderr)
         return 1
     if not policies:
         print(f"check_config: no <seat>.toml policies in {argv[1]}", file=sys.stderr)
         return 1
-    problems = check(config, policies)
+    problems = check(config, policies, bench)
     for p in problems:
         print(p)
+    if bench is not None and bench.autonomous:
+        print("WARNING: fully autonomous mode: agent votes can lift absolute deny entries with no human review")
     if not problems:
-        print(f"ok: {len(policies)} seat(s), {len(cel_rules(policies))} rule(s)")
+        print(f"ok: {len(policies)} seat(s), {len(cel_rules(policies, bench))} rule(s)")
     return 1 if problems else 0
 
 

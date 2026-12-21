@@ -141,6 +141,29 @@ class ExtMcpService(pb_grpc.ExtMcpServicer):
         return _denied(d.reason, d.request_hash, cap=cap, call_id=d.audit_id, case_id=d.case_id)
 
 
+def _bench_startup(fb, pdir) -> None:
+    """Refuse to start on a bench whose courts leave an ask or appealable deny entry without a court; say loudly when
+    the bench is in fully autonomous mode (no human needed to lift an absolute deny)."""
+    from .policy import Policy
+    try:
+        bench = fb.bench()
+        fb.key()
+        pols = {}
+        for f in sorted(Path(pdir).glob("*.toml")):
+            pol = Policy.load(f)
+            pols[pol.seat] = pol
+        problems = bench.uncovered(pols)
+    except Exception as e:  # noqa: BLE001
+        raise SystemExit(f"bench unusable: {type(e).__name__}: {e}") from None
+    if problems:
+        raise SystemExit("bench: courts do not cover the policies: " + "; ".join(problems))
+    if bench.autonomous:
+        msg = ("FULLY AUTONOMOUS MODE: agent votes can lift absolute deny entries with no human review "
+               "(bench autonomy_acknowledged). Audit rows decided without a human carry autonomous = 1.")
+        log.warning(msg)
+        sys.stderr.write("WARNING: " + msg + "\n")
+
+
 def _check_listen(addr: str) -> str:
     if addr.startswith("unix:"):
         return addr
@@ -160,6 +183,8 @@ def serve(block: bool = True):
     bf, kf = os.environ.get("OFFICE_BENCH_FILE"), os.environ.get("OFFICE_GATE_KEY_FILE")
     if bool(bf) != bool(kf):
         raise SystemExit("OFFICE_BENCH_FILE and OFFICE_GATE_KEY_FILE go together")
+    if bf:
+        _bench_startup(FileBench(bf, kf), pdir)
     gate = Gate(DirPolicySource(Path(pdir)), Store(Path(db)), notify=webhook_notifier(),
                 bench=FileBench(bf, kf) if bf else None)
     server = grpc.server(futures.ThreadPoolExecutor(max_workers=8))
