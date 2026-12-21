@@ -31,7 +31,7 @@ from tickets.parse import Event
 from tickets.state import Store
 
 ROOT = Path(__file__).resolve().parent.parent
-RUNNER_EXITS = {0: "ok", 1: "task", 2: "config", 3: "exhausted", 4: "busy", 64: "usage", 70: "internal"}
+RUNNER_EXITS = {0: "ok", 1: "task", 2: "config", 3: "exhausted", 4: "busy", 5: "stopped", 64: "usage", 70: "internal"}
 SUMMARY_MAX = 300
 SECRETISH = ("KEY", "SECRET", "TOKEN", "JWT", "PASSWORD", "PASSWD", "CREDENTIAL")
 RUNNER_SET = ("OFFICE_ENGINE", "OFFICE_MODEL", "OFFICE_EFFORT", "OFFICE_EVENTS", "OFFICE_AUTH", "OFFICE_RESUME",

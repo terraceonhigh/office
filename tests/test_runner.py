@@ -36,6 +36,7 @@ with open(log, "a") as f:
     f.write(json.dumps({"engine": f"{name}/{model}", "argv": a, "prompt": a[-1],
                         "env": {k: v for k, v in os.environ.items() if k.startswith("OFFICE_")}}) + "\n")
 steps = json.load(open(os.path.join(d, f"{name}-{model}.json")))
+open(os.path.join(d, f"harness-{n}.pid"), "w").write(str(os.getpid()))
 step = steps[min(n, len(steps) - 1)]
 for line in open(os.path.join(os.environ["FIX_DIR"], step.get("fixture", "empty.jsonl"))):
     sys.stdout.write(line); sys.stdout.flush()
@@ -663,3 +664,88 @@ def test_liveness_must_outlast_the_bash_ceiling(rig, monkeypatch, capsys, bash_m
     else:
         assert rc == EXIT_USAGE and not rig.launches()
         assert "OFFICE_BASH_MAX_TIMEOUT_S" in capsys.readouterr().err
+
+
+# --- the runner dies: its harness must not outlive it (no orphan, no double launch) ----------------------------
+
+import signal as _signal
+import subprocess as _subprocess
+import sys as _sys
+
+from runner.run import EXIT_STOPPED, pdeathsig_preexec
+
+
+def _start_cli_runner(rig):
+    rig.script("claude/m1", {"fixture": "claude_init.jsonl", "hang": True})
+    cfg = rig.tmp / "engines.toml"
+    cfg.write_text('[[engines]]\nharness = "claude"\nmodel = "m1"\nauth = "none"\n')
+    env = dict(rig.env, PYTHONPATH=str(ROOT))
+    p = _subprocess.Popen([_sys.executable, "-m", "runner", "run", "do the task", "--config", str(cfg),
+                           "--seat-dir", str(rig.seat)], cwd=ROOT, env=env, stdin=_subprocess.DEVNULL,
+                          stdout=_subprocess.PIPE, stderr=_subprocess.PIPE, start_new_session=True)
+    pidf = rig.fake / "harness-0.pid"
+    for _ in range(200):
+        if pidf.exists() and pidf.read_text().strip() and list(rig.fake.glob("grandchild-*.pid")):
+            break
+        time.sleep(0.05)
+    else:
+        p.kill()
+        raise AssertionError("harness never started")
+    return p, int(pidf.read_text())
+
+
+def _wait_pid_gone(pid, s=10):
+    for _ in range(int(s / 0.05)):
+        if _gone(pid):
+            return True
+        time.sleep(0.05)
+    return _gone(pid)
+
+
+@pytest.mark.parametrize("sig", [_signal.SIGTERM, _signal.SIGINT])
+def test_sigterm_kills_the_harness_group_and_exits_stopped(rig, sig):
+    p, harness = _start_cli_runner(rig)
+    p.send_signal(sig)
+    out, err = p.communicate(timeout=30)
+    assert p.returncode == EXIT_STOPPED, (p.returncode, err[-2000:])
+    res = json.loads(out.decode().strip().splitlines()[-1])
+    assert res["status"] == "stopped" and _signal.Signals(sig).name in res["detail"]
+    assert _wait_pid_gone(harness), "harness outlived the runner"
+    _wait_gone(rig)                                     # the harness's child (same group) too
+    with open(rig.seat / LOCK_NAME, "a+") as f:         # the lock was released, and only after the kill
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+@pytest.mark.skipif(not _sys.platform.startswith("linux"), reason="PR_SET_PDEATHSIG is Linux only")
+def test_sigkilled_runner_takes_the_harness_with_it(rig):
+    p, harness = _start_cli_runner(rig)
+    p.kill()                                            # SIGKILL: no handler runs
+    p.wait(timeout=10)
+    try:
+        assert _wait_pid_gone(harness), "harness outlived a SIGKILLed runner (PDEATHSIG not set)"
+        # The seat is free again and a new job does not run beside an orphan.
+        rig.script("claude/m1", {"fixture": "claude_ok.jsonl"})
+        assert rig.runner(engines("claude/m1")).run("second job here").status == "ok"
+    finally:
+        for f in rig.fake.glob("grandchild-*.pid"):     # PDEATHSIG covers the leader only; tidy its sleep child
+            try:
+                os.kill(int(f.read_text()), _signal.SIGKILL)
+            except (ProcessLookupError, ValueError):
+                pass
+
+
+def test_pdeathsig_is_a_noop_off_linux(monkeypatch):
+    import runner.run as R
+    monkeypatch.setattr(R, "_prctl", None)
+    monkeypatch.setattr(R.sys, "platform", "darwin")
+    assert pdeathsig_preexec() is None
+    monkeypatch.setattr(R, "_prctl", None)
+
+
+def test_signal_handlers_restored_after_in_process_main(rig, monkeypatch):
+    rig.script("claude/m1", {"fixture": "claude_ok.jsonl"})
+    for k, v in rig.env.items():
+        monkeypatch.setenv(k, v)
+    before = {s: _signal.getsignal(s) for s in (_signal.SIGTERM, _signal.SIGINT, _signal.SIGHUP)}
+    assert main(["run", "do the task", "--config", str(_cfg(rig)), "--seat-dir", str(rig.seat)]) == EXIT_OK
+    assert {s: _signal.getsignal(s) for s in before} == before

@@ -24,12 +24,14 @@ which of the seat's own login folders the vendor harness reads (office-launch); 
 Context requests: after an ok harness turn the runner applies a pending `office context cut|reset|compact` request
 from the seat folder (runner/context.py) and continues the job, at most --ctx-max-ops times per job.
 Exit codes: 0 ok, 1 task, 2 config (also: bad engine config or state file), 3 exhausted, 4 busy, 64 usage (bad
-flags or numbers, including --liveness-s not above OFFICE_BASH_MAX_TIMEOUT_S + 60), 70 internal error (an uncaught
+flags or numbers, including --liveness-s not above OFFICE_BASH_MAX_TIMEOUT_S + 60), 5 stopped (SIGTERM, SIGINT or
+SIGHUP: the harness's process group is killed first), 70 internal error (an uncaught
 exception in the runner itself; never 1, which means the task failed).
 """
 from __future__ import annotations
 
 import argparse
+import ctypes
 import fcntl
 import json
 import math
@@ -58,6 +60,7 @@ STATE_NAME = "runner-state.json"
 LOCK_NAME = ".runner.lock"
 COMMANDS_LOG = Path("scratch") / "office-bash" / "commands.jsonl"
 EXIT_OK, EXIT_TASK, EXIT_CONFIG, EXIT_EXHAUSTED, EXIT_BUSY, EXIT_USAGE = 0, 1, 2, 3, 4, 64
+EXIT_STOPPED = 5                                     # the runner got SIGTERM/SIGINT/SIGHUP; harness group killed
 EXIT_INTERNAL = 70                                   # EX_SOFTWARE: a bug in the runner, not the task's failure
 BASH_MAX_TIMEOUT_DEFAULT = 900                       # office-launch: ${OFFICE_BASH_MAX_TIMEOUT_S:-900}
 LIVENESS_MARGIN_S = 60                               # the harness MCP tool timeout is the bash ceiling + 60 s
@@ -81,6 +84,52 @@ CTX_REFUSED = ("Context, not a new instruction. Your office context request was 
 COMPACT_PROMPT = "/compact Keep what is needed to finish the task in progress. The agent's own note: {note}"
 
 
+class Stopped(BaseException):
+    """Raised from the runner's SIGTERM/SIGINT/SIGHUP handler, after the harness's process group was killed.
+    A BaseException, so no `except Exception` on the way swallows it; `finally` blocks (fork record, lock) still run."""
+
+    def __init__(self, signum: int):
+        super().__init__(signum)
+        self.signum = signum
+
+
+PR_SET_PDEATHSIG = 1
+_prctl = None
+
+
+def _load_prctl():
+    """libc prctl via ctypes, resolved once in the parent (never in a forked child). None off Linux or if missing."""
+    global _prctl
+    if _prctl is None:
+        _prctl = False
+        if sys.platform.startswith("linux"):
+            try:
+                f = ctypes.CDLL(None, use_errno=True).prctl
+                f.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
+                f.restype = ctypes.c_int
+                _prctl = f
+            except (OSError, AttributeError):
+                pass
+    return _prctl or None
+
+
+def pdeathsig_preexec() -> Callable[[], None] | None:
+    """A preexec_fn: the kernel SIGKILLs the child when the thread that launched it dies, so a runner killed with
+    SIGKILL (no handler runs) does not leave its harness running. If the runner already died between fork and
+    prctl (the child was re-parented), the child exits at once. Survives the harness `exec` (not setuid).
+    Covers the group leader only; its own children see EOF on the harness's pipes. None (a no-op) off Linux."""
+    prctl = _load_prctl()
+    if prctl is None:
+        return None
+    parent = os.getpid()
+
+    def preexec() -> None:                       # runs in the child between fork and exec: keep it tiny
+        prctl(PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0)
+        if os.getppid() != parent:
+            os._exit(1)
+    return preexec
+
+
 @dataclass
 class Attempt:
     engine: str
@@ -90,7 +139,7 @@ class Attempt:
 
 @dataclass
 class JobResult:
-    status: str                       # ok | task | config | exhausted | busy
+    status: str                       # ok | task | config | exhausted | busy | stopped
     exit_code: int
     engine: str | None = None
     detail: str = ""
@@ -146,6 +195,8 @@ class Runner:
         self.clock, self.sleep = clock, sleep
         self._announce = announce
         self.seat = seat or self.env.get("OFFICE_SEAT") or "seat"
+        self._child: subprocess.Popen | None = None   # the live harness launch, for the signal handler
+        self._stopping = 0
 
     # --- small pieces ---------------------------------------------------------------------------------------
 
@@ -182,6 +233,21 @@ class Runner:
         return (CONTEXT_HEAD.format(why=why, engine=engine.key) + note +
                 f"\n\n--- handover.md ---\n{handover.rstrip()}\n--- last office.bash commands (commands.jsonl) ---\n"
                 f"{cmds}\n--- end of context ---\n\nThe task, unchanged:\n{prompt}")
+
+    def stop(self, signum: int, frame=None) -> None:
+        """Signal handler (install it from the main thread; see main()). Kills the live harness's whole process
+        group at once, then raises Stopped so the job unwinds through its finally blocks and the lock is released
+        only after the harness is gone. A second signal while unwinding does nothing."""
+        if self._stopping:
+            return
+        self._stopping = signum
+        p = self._child
+        if p is not None:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+        raise Stopped(signum)
 
     # --- one launch ---------------------------------------------------------------------------------------
 
@@ -222,9 +288,10 @@ class Runner:
                 p = subprocess.Popen([*self.launcher, "run", prompt], env=self.engine_env(e, extra_env),
                                      cwd=self.seat_dir,
                                      stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=err,
-                                     start_new_session=True)
-            except (OSError, ValueError) as x:                     # ValueError: e.g. a NUL in argv
+                                     start_new_session=True, preexec_fn=pdeathsig_preexec())
+            except (OSError, ValueError, subprocess.SubprocessError) as x:   # ValueError: e.g. a NUL in argv
                 return C.Signal(C.CONFIG, detail=f"cannot start launcher: {x}"), []
+            self._child = p
             q: queue.Queue = queue.Queue()
 
             def read():
@@ -287,6 +354,7 @@ class Runner:
                     os.killpg(p.pid, signal.SIGKILL)
                 except (ProcessLookupError, PermissionError):
                     pass
+                self._child = None
                 reader.join(5)
                 if not reader.is_alive():
                     p.stdout.close()
@@ -637,6 +705,20 @@ def _main(argv: list[str] | None) -> int:
                quota_used_pct=a.quota_used_pct, quota_cooldown_s=a.quota_cooldown_s,
                auth_cooldown_s=a.auth_cooldown_s, context_lines=a.context_lines, ctx_max_ops=a.ctx_max_ops,
                announce=office_announcer(a.announce_tool, base, a.announce_text_arg))
-    res = r.run(a.prompt)
+    # SIGTERM/SIGINT/SIGHUP: kill the harness group, unwind, exit EXIT_STOPPED. Only the main thread may install
+    # handlers; the previous ones are restored so an in-process caller (tests) is left as it was.
+    old = {}
+    if threading.current_thread() is threading.main_thread():
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            old[sig] = signal.signal(sig, r.stop)
+    try:
+        res = r.run(a.prompt)
+    except Stopped as x:
+        name = signal.Signals(x.signum).name
+        r.announce(f"runner stopped by {name}; harness process group killed")
+        res = JobResult("stopped", EXIT_STOPPED, detail=f"stopped by {name}; harness process group killed")
+    finally:
+        for sig, h in old.items():
+            signal.signal(sig, h)
     print(json.dumps(res.as_dict()))
     return res.exit_code

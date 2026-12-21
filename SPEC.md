@@ -716,6 +716,8 @@ DESIGN section 9. `python -m runner check [--config FILE]` and `python -m runner
   | hung (no event for `--liveness-s`, default 1200) | kill the group, retry once, then fail over; ok if a success result was already seen | |
   | every engine failed or cooling | stop | 3 |
 
+  SIGTERM, SIGINT or SIGHUP: the runner SIGKILLs the harness's process group, then exits 5 (`stopped`); every harness
+  is launched with `PR_SET_PDEATHSIG = SIGKILL` on Linux, so a SIGKILLed runner takes the harness with it.
   Usage errors exit 64: unknown flags, and numbers out of range (non-finite; `--liveness-s` <= 0; negative
   backoff or cooldowns; `--retry-max` or `--ctx-max-ops` above 100; `--quota-used-pct` outside (0, 100]). `run` also
   exits 64 when `--liveness-s` <= `OFFICE_BASH_MAX_TIMEOUT_S` (default 900) + 60, because a silent office.bash command
@@ -754,8 +756,8 @@ authenticate the seat.
   with the older `tools`/`permission` keys, so built-ins-off for opencode seats is unproven;
 - the grpcio dependency;
 - runner: `auth` does nothing at runtime; opencode may still use an OAuth in its own auth store;
-- runner: a SIGKILLed runner releases the flock while the harness (own session) keeps running, so a second
-  job can overlap it (fix: `PR_SET_PDEATHSIG` plus a SIGTERM handler that kills the group);
+- runner: a SIGKILLed runner takes the harness with it (`PR_SET_PDEATHSIG`, Linux only), but not the harness's own
+  children: an office.bash command already running when the runner dies can outlast it, and the next job;
 - runner: a recovered transient signal outranks the final task failure, and broad stderr AUTHN words
   (`401`, `oauth`) can cause needless failover and sponsor alerts (bounded, not loops);
 - runner: no overall time cap per attempt or job;
@@ -775,9 +777,9 @@ authenticate the seat.
 - tickets: a stale entry is detected by its owner's pid; pid reuse can keep one alive (it then blocks that ticket);
 - tickets: one shared secret for every endpoint, and the MAC covers the body, not the path. Shapes are disjoint, so
   a signed body replayed to another path is a 400, but per-endpoint secrets would be stronger;
-- tickets: at `job_timeout_s` the runner's process group is killed, but the harness runs in its own session and the
-  runner has no SIGTERM handler, so the harness can outlive it (the runner risk above). Killing a `podman exec`
-  client may not stop the process inside the container [A];
+- tickets: at `job_timeout_s` the runner gets SIGTERM, kills the harness's group and exits 5. Killing a `podman exec`
+  client may not deliver that signal to the runner inside the container [A]; set `job_timeout_s` above the
+  runner's `--job-max-s` so the runner stops itself first;
 - tickets: the lock probe holds a shared flock for an instant, so a runner started by hand at that same instant
   exits 4 (busy);
 - tickets: after a restart, a job left running is labelled needs-human even if its runner is still alive;

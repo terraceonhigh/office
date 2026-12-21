@@ -163,11 +163,23 @@ events, stderr and exit code. It is not a chain of ifs.
 | hung | no event for `--liveness-s` (default 1200 s) | kill the process group, retry once, then fail over. If the success result was already seen, it is ok, not a rerun | |
 | (all failed or cooling) | | stop | 3 |
 
-Other exits: 4 busy (another job holds the seat), 64 usage (an unknown flag, or a number out of range: a
+Other exits: 4 busy (another job holds the seat), 5 stopped (see below), 64 usage (an unknown flag, or a number out of range: a
 non-positive or non-finite `--liveness-s`, a negative backoff or cooldown, `--retry-max` above 100 and so on), 70
 internal (an uncaught exception in the runner itself, never 1, which means the task failed). Error detail is redacted (key-, JWT- and token-shaped
 strings) before it reaches the state file, the announce line or the JSON result. Announcements (switches, stops,
 sponsor alerts) go out as an Office tool call when `--announce-tool` / `OFFICE_ANNOUNCE_TOOL` is set.
+
+**When the runner itself is stopped.** The harness runs in its own session, so killing the runner's process group
+does not reach it. Two things keep it from outliving the runner and overlapping the next job:
+
+- SIGTERM, SIGINT and SIGHUP: the runner SIGKILLs the harness's process group, unwinds (fork record, then the lock)
+  and exits 5 with `status: "stopped"`.
+- SIGKILL (no handler can run): on Linux each harness is launched with `PR_SET_PDEATHSIG = SIGKILL` (ctypes
+  `prctl` in the child before `exec`; elsewhere a no-op), so the kernel kills it when the runner dies. This covers
+  the harness process itself, which `office-launch` `exec`s; its children (the office.bash MCP server and a
+  command it is running) are not signalled directly. They lose their stdio, and the MCP server exits on EOF, but a
+  command already running may finish on its own, bounded by its `timeout_s` only if the server is still there [A].
+  PDEATHSIG follows the launching *thread*: call `Runner.run` from a thread that outlives the job (the CLI does).
 
 Two deviations to know about:
 
