@@ -11,6 +11,9 @@ Volume=/etc/office/egress/tinyproxy.conf:/etc/tinyproxy/tinyproxy.conf:ro,Z
 Volume=/etc/office/egress/allow.txt:/etc/tinyproxy/allow.txt:ro,Z
 Network=office-seats.network
 Network=podman
+# Booted 21 Dec 2026: the internal network's resolver answers NXDOMAIN for outside names and is listed first, so give
+# the proxy its own resolv.conf (any resolver it can reach on the default network):
+# Volume=/etc/office/egress/resolv.conf:/etc/resolv.conf:ro,Z
 ReadOnly=true
 DropCapability=ALL
 NoNewPrivileges=true

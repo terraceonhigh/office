@@ -1169,6 +1169,10 @@ authenticate the seat.
 
 ## 11. Open risks
 
+- egress, booted 21 Dec 2026 (one tinyproxy 1.11.0 per seat, each on the seat's own internal network): works with
+  `FilterExtended On` (1.11.0 refuses `FilterType`), and needs its own resolv.conf (the internal network's resolver
+  answers NXDOMAIN for outside names). A tool server that must reach a host process cannot use a unix socket under
+  SELinux (container_t may not connectto an unconfined process); a file queue in a shared directory works.
 - agy harness (21 Dec 2026): its tool lock-down is agy's own permission list (allow `mcp(office/*)` only), set by
   root-owned read-only config the launcher verifies, plus `--settings`. Whether every native tool honours it, and
   whether agy reads other seat-plantable config, is [A]. If it leaks, native actions are bounded by the container
