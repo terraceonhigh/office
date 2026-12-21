@@ -16,7 +16,7 @@ Event shapes ([A] = not observed live; see tests/fixtures/runner/README.md):
   and payload.* are matched.
 - opencode: no event schema is assumed [A]; exit code only.
 
-Classes: ok, retry, quota, auth, config, task (hung is decided by the runner's liveness clock, not here).
+Classes: ok, retry, quota, auth, config, task (hung and timeout are decided by the runner's clocks, not here).
 A "soft" quota row is the proactive threshold: the job may still finish ok; the engine cools afterwards.
 """
 from __future__ import annotations
@@ -26,6 +26,7 @@ import re
 from dataclasses import dataclass
 
 OK, RETRY, QUOTA, AUTH, CONFIG, TASK, HUNG, CRASH = "ok", "retry", "quota", "auth", "config", "task", "hung", "crash"
+TIMEOUT = "timeout"                                   # decided by the runner: --attempt-max-s / --job-max-s
 # crash: the harness died by a signal (OOM kill, SIGSEGV, SIGABRT); fail over at once, no cooldown.
 CRASH_EXITS = {128 + 6, 128 + 9, 128 + 11}           # SIGABRT, SIGKILL, SIGSEGV relayed by a shell
 PRIORITY = (CONFIG, AUTH, QUOTA, CRASH, RETRY, TASK)        # when several hard signals fire, the first listed decides

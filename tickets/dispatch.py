@@ -31,7 +31,7 @@ from tickets.parse import Event
 from tickets.state import Store
 
 ROOT = Path(__file__).resolve().parent.parent
-RUNNER_EXITS = {0: "ok", 1: "task", 2: "config", 3: "exhausted", 4: "busy", 5: "stopped", 64: "usage", 70: "internal"}
+RUNNER_EXITS = {0: "ok", 1: "task", 2: "config", 3: "exhausted", 4: "busy", 5: "stopped", 6: "timeout", 64: "usage", 70: "internal"}
 SUMMARY_MAX = 300
 SECRETISH = ("KEY", "SECRET", "TOKEN", "JWT", "PASSWORD", "PASSWD", "CREDENTIAL")
 RUNNER_SET = ("OFFICE_ENGINE", "OFFICE_MODEL", "OFFICE_EFFORT", "OFFICE_EVENTS", "OFFICE_AUTH", "OFFICE_RESUME",
@@ -60,10 +60,17 @@ def build_prompt(cfg: Config, key: str, summary: str) -> str:
                          summary=json.dumps(clean_summary(summary), ensure_ascii=True))
 
 
-def runner_argv(seat: Seat, prompt: str) -> list:
+def runner_argv(seat: Seat, prompt: str, job_max_s: float | None = None) -> list:
     if "\x00" in prompt:
         raise ValueError("NUL in prompt")
-    return [*seat.runner, "run", "--config", seat.runner_config, "--seat-dir", seat.runner_seat_dir, "--", prompt]
+    cap = ["--job-max-s", repr(float(job_max_s))] if job_max_s else []
+    return [*seat.runner, "run", "--config", seat.runner_config, "--seat-dir", seat.runner_seat_dir, *cap, "--", prompt]
+
+
+def runner_job_max_s(timeout_s: float) -> float:
+    """The runner's own --job-max-s, a little under the adapter's kill: the runner stops itself cleanly first (exit 6)
+    and the adapter's SIGTERM is only the backstop."""
+    return timeout_s - min(60.0, timeout_s * 0.1)
 
 
 def runner_env(seat: Seat, key: str, subject: str | None) -> dict:
@@ -77,7 +84,7 @@ def runner_env(seat: Seat, key: str, subject: str | None) -> dict:
 def spawn_runner(seat: Seat, prompt: str, env: dict, timeout_s: float) -> int | None:
     """Run one job to the end; None if it ran past timeout_s (its process group is killed)."""
     with tempfile.TemporaryFile() as out:
-        p = subprocess.Popen(runner_argv(seat, prompt), stdin=subprocess.DEVNULL, stdout=out, stderr=out, env=env,
+        p = subprocess.Popen(runner_argv(seat, prompt, runner_job_max_s(timeout_s)), stdin=subprocess.DEVNULL, stdout=out, stderr=out, env=env,
                              cwd=ROOT, start_new_session=True)
         try:
             return p.wait(timeout=timeout_s)

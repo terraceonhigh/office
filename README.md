@@ -161,9 +161,11 @@ events, stderr and exit code. It is not a chain of ifs.
 | config | unknown flag, binary missing, exit 126/127 | stop and alert, no failover | 2 |
 | task | the model's own failure, or anything unexplained | report, no failover | 1 |
 | hung | no event for `--liveness-s` (default 1200 s) | kill the process group, retry once, then fail over. If the success result was already seen, it is ok, not a rerun | |
+| timeout | one launch ran past `--attempt-max-s` (default 4 h), however chatty | kill the process group, fail over (no retry, no cooldown); ok if the success result was already seen | |
+| timeout | the job ran past `--job-max-s` (default 12 h), retries, backoff and failovers included | kill the process group, stop, no further launch | 6 |
 | (all failed or cooling) | | stop | 3 |
 
-Other exits: 4 busy (another job holds the seat), 5 stopped (see below), 64 usage (an unknown flag, or a number out of range: a
+Other exits: 4 busy (another job holds the seat), 5 stopped (see below), 6 job timeout, 64 usage (an unknown flag, or a number out of range: a
 non-positive or non-finite `--liveness-s`, a negative backoff or cooldown, `--retry-max` above 100 and so on), 70
 internal (an uncaught exception in the runner itself, never 1, which means the task failed). Error detail is redacted (key-, JWT- and token-shaped
 strings) before it reaches the state file, the announce line or the JSON result. Announcements (switches, stops,
@@ -405,8 +407,10 @@ Other details:
 - Jira Automation's "Send web request" cannot compute an HMAC [A]. Use a system webhook with a secret, or a signing
   relay.
 
-**The job.** `<runner argv> run --config <runner_config> --seat-dir <runner_seat_dir> -- <prompt>`, without a
-shell, in its own session, killed at `job_timeout_s`.
+**The job.** `<runner argv> run --config <runner_config> --seat-dir <runner_seat_dir> --job-max-s <cap> -- <prompt>`,
+without a shell, in its own session, killed at `job_timeout_s`. The runner's `--job-max-s` is set a little below
+`job_timeout_s` (by 10%, at most 60 s), so the runner stops the job itself (exit 6) and the adapter's SIGTERM is only a
+backstop.
 
 The runner argv is required, for example `["podman", "exec", "seat-x", "python3", "-m", "runner"]`. There is no
 default: a local `python -m runner` would give the model a shell on the adapter's host, with no container wall,

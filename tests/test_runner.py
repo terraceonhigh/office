@@ -40,6 +40,10 @@ open(os.path.join(d, f"harness-{n}.pid"), "w").write(str(os.getpid()))
 step = steps[min(n, len(steps) - 1)]
 for line in open(os.path.join(os.environ["FIX_DIR"], step.get("fixture", "empty.jsonl"))):
     sys.stdout.write(line); sys.stdout.flush()
+if step.get("chatter"):                            # never silent, never done: only a wall-clock cap ends it
+    for _ in range(300):
+        sys.stdout.write(json.dumps({"type": "system", "subtype": "tick"}) + "\n"); sys.stdout.flush()
+        time.sleep(0.1)
 if step.get("hang") or step.get("linger"):
     p = subprocess.Popen(["sleep", "30"])          # inherits stdout
     open(os.path.join(d, f"grandchild-{n}.pid"), "w").write(str(p.pid))
@@ -672,7 +676,7 @@ import signal as _signal
 import subprocess as _subprocess
 import sys as _sys
 
-from runner.run import EXIT_STOPPED, pdeathsig_preexec
+from runner.run import EXIT_STOPPED, EXIT_TIMEOUT, pdeathsig_preexec
 
 
 def _start_cli_runner(rig):
@@ -749,3 +753,61 @@ def test_signal_handlers_restored_after_in_process_main(rig, monkeypatch):
     before = {s: _signal.getsignal(s) for s in (_signal.SIGTERM, _signal.SIGINT, _signal.SIGHUP)}
     assert main(["run", "do the task", "--config", str(_cfg(rig)), "--seat-dir", str(rig.seat)]) == EXIT_OK
     assert {s: _signal.getsignal(s) for s in before} == before
+
+
+# --- wall-clock caps: an attempt or a job that keeps talking but never finishes ----------------------------------
+
+def _run_bg(r, prompt="do the task", limit=30):
+    out = {}
+    t0 = time.monotonic()
+    t = threading.Thread(target=lambda: out.setdefault("res", r.run(prompt)), daemon=True)
+    t.start()
+    t.join(limit)
+    assert not t.is_alive(), "runner hung"
+    return out["res"], time.monotonic() - t0
+
+
+def test_attempt_cap_kills_a_chatty_attempt_and_fails_over(rig):
+    rig.script("claude/m1", {"fixture": "claude_init.jsonl", "chatter": True})
+    rig.script("codex/m2", {"fixture": "codex_ok.jsonl"})
+    r = rig.runner(engines(*TWO), liveness_s=20, attempt_max_s=1, kill_grace_s=1)
+    res, took = _run_bg(r)
+    assert [a.cls for a in res.attempts] == [C.TIMEOUT, C.OK] and res.status == "ok"
+    assert "--attempt-max-s" in res.attempts[0].detail
+    assert len(rig.launches("claude/m1")) == 1                         # no same-engine retry
+    assert took < 15
+
+
+def test_job_cap_stops_the_job_with_no_further_launch(rig):
+    rig.script("claude/m1", {"fixture": "claude_init.jsonl", "chatter": True})
+    rig.script("codex/m2", {"fixture": "codex_ok.jsonl"})
+    r = rig.runner(engines(*TWO), liveness_s=20, attempt_max_s=60, job_max_s=1.5, kill_grace_s=1)
+    res, took = _run_bg(r)
+    assert (res.status, res.exit_code) == ("timeout", EXIT_TIMEOUT)
+    assert "--job-max-s" in res.detail and [a.cls for a in res.attempts] == [C.TIMEOUT]
+    assert len(rig.launches()) == 1 and took < 15
+    assert any("--job-max-s" in l for l in rig.lines)
+
+
+def test_job_cap_bounds_a_retry_loop(rig):
+    rig.script("claude/m1", {"fixture": "claude_overloaded.jsonl", "exit": 1})
+    r = rig.runner(engines("claude/m1"), retry_max=100, job_max_s=1.5)
+    res, took = _run_bg(r)
+    assert res.status == "timeout" and took < 15
+    assert 1 <= len(rig.launches()) < 100
+    assert all(s <= 1.5 for s in rig.sleeps)                            # backoff never sleeps past the cap
+
+
+def test_result_seen_before_the_cap_is_ok(rig):
+    rig.script("claude/m1", {"fixture": "claude_ok.jsonl", "chatter": True})
+    r = rig.runner(engines("claude/m1"), liveness_s=20, attempt_max_s=1, kill_grace_s=1)
+    res, took = _run_bg(r)
+    assert res.status == "ok" and len(rig.launches()) == 1 and took < 15
+
+
+@pytest.mark.parametrize("flag", ["--attempt-max-s", "--job-max-s"])
+@pytest.mark.parametrize("value", ["0", "-1", "nan", "1e12"])
+def test_cli_caps_validated(rig, flag, value):
+    assert main(["run", "do the task", "--config", str(_cfg(rig)), "--seat-dir", str(rig.seat),
+                 f"{flag}={value}"]) == EXIT_USAGE
+    assert not rig.launches()

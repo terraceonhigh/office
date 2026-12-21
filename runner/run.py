@@ -15,6 +15,8 @@ moves forward, so it returns to the primary only between jobs, after its cooldow
     config  stop and alert, no failover                                       exit 2
     task    report, no failover                                               exit 1
     hung    no event for --liveness-s: kill the process group, retry once, then fail over
+    timeout an attempt ran past --attempt-max-s (default 4 h): kill the process group, fail over (no retry);
+            the job ran past --job-max-s (default 12 h): kill it, stop, no further launch         exit 6
     every engine failed or cooling: stop                                      exit 3
 
 The runner only sets OFFICE_ENGINE, OFFICE_MODEL, OFFICE_EFFORT, OFFICE_EVENTS and OFFICE_AUTH (plus OFFICE_RESUME,
@@ -25,7 +27,7 @@ Context requests: after an ok harness turn the runner applies a pending `office 
 from the seat folder (runner/context.py) and continues the job, at most --ctx-max-ops times per job.
 Exit codes: 0 ok, 1 task, 2 config (also: bad engine config or state file), 3 exhausted, 4 busy, 64 usage (bad
 flags or numbers, including --liveness-s not above OFFICE_BASH_MAX_TIMEOUT_S + 60), 5 stopped (SIGTERM, SIGINT or
-SIGHUP: the harness's process group is killed first), 70 internal error (an uncaught
+SIGHUP: the harness's process group is killed first), 6 job timeout (--job-max-s), 70 internal error (an uncaught
 exception in the runner itself; never 1, which means the task failed).
 """
 from __future__ import annotations
@@ -60,6 +62,7 @@ STATE_NAME = "runner-state.json"
 LOCK_NAME = ".runner.lock"
 COMMANDS_LOG = Path("scratch") / "office-bash" / "commands.jsonl"
 EXIT_OK, EXIT_TASK, EXIT_CONFIG, EXIT_EXHAUSTED, EXIT_BUSY, EXIT_USAGE = 0, 1, 2, 3, 4, 64
+EXIT_TIMEOUT = 6                                     # the job ran past --job-max-s
 EXIT_STOPPED = 5                                     # the runner got SIGTERM/SIGINT/SIGHUP; harness group killed
 EXIT_INTERNAL = 70                                   # EX_SOFTWARE: a bug in the runner, not the task's failure
 BASH_MAX_TIMEOUT_DEFAULT = 900                       # office-launch: ${OFFICE_BASH_MAX_TIMEOUT_S:-900}
@@ -139,7 +142,7 @@ class Attempt:
 
 @dataclass
 class JobResult:
-    status: str                       # ok | task | config | exhausted | busy | stopped
+    status: str                       # ok | task | config | exhausted | busy | stopped | timeout
     exit_code: int
     engine: str | None = None
     detail: str = ""
@@ -172,10 +175,12 @@ class Runner:
                  liveness_s: float = 1200, retry_max: int = 3, backoff_s: float = 5, backoff_max_s: float = 300,
                  quota_used_pct: float = 90, quota_cooldown_s: float = 3600, max_cooldown_s: float = 8 * 86400,
                  auth_cooldown_s: float = 3600, kill_grace_s: float = 5,
+                 attempt_max_s: float = 4 * 3600, job_max_s: float = 12 * 3600,
                  context_lines: int = 50, context_max_chars: int = 20000, ctx_max_ops: int = 5,
                  clock: Callable[[], float] = time.time, sleep: Callable[[float], None] = time.sleep,
                  announce: Callable[[str], None] | None = None, seat: str | None = None):
-        for name, v, lo in (("liveness_s", liveness_s, None), ("backoff_s", backoff_s, 0),
+        for name, v, lo in (("liveness_s", liveness_s, None), ("attempt_max_s", attempt_max_s, None),
+                            ("job_max_s", job_max_s, None), ("backoff_s", backoff_s, 0),
                             ("backoff_max_s", backoff_max_s, 0), ("retry_max", retry_max, 0)):
             if not (isinstance(v, (int, float)) and math.isfinite(v) and (v > 0 if lo is None else v >= lo)):
                 raise ValueError(f"{name} must be a finite number {'> 0' if lo is None else '>= 0'}, got {v!r}")
@@ -187,6 +192,8 @@ class Runner:
         self.quota_used_pct, self.quota_cooldown_s = float(quota_used_pct), float(quota_cooldown_s)
         self.max_cooldown_s, self.auth_cooldown_s = float(max_cooldown_s), float(auth_cooldown_s)
         self.kill_grace_s = float(kill_grace_s)
+        self.attempt_max_s, self.job_max_s = float(attempt_max_s), float(job_max_s)
+        self._job_deadline: float | None = None      # time.monotonic() when the running job must stop
         self.context_lines, self.context_max_chars = int(context_lines), int(context_max_chars)
         self.ctx_max_ops = int(ctx_max_ops)
         self.last_session: str | None = None         # claude session id seen in the last attempt's events
@@ -283,6 +290,11 @@ class Runner:
         signals: list[C.Signal] = []
         self.last_session = None
         self._session_info(e, None)
+        # Wall-clock caps on the real monotonic clock (self.clock may be a test clock). Events keep liveness happy
+        # but never extend these.
+        deadline, cap = time.monotonic() + self.attempt_max_s, "attempt"
+        if self._job_deadline is not None and self._job_deadline < deadline:
+            deadline, cap = self._job_deadline, "job"
         with tempfile.TemporaryFile() as err:
             try:
                 p = subprocess.Popen([*self.launcher, "run", prompt], env=self.engine_env(e, extra_env),
@@ -304,13 +316,16 @@ class Runner:
 
             reader = threading.Thread(target=read, daemon=True)
             reader.start()
-            hung = False
+            hung = overrun = False
             last = time.monotonic()
             exited_at = None
             try:
                 while True:
+                    if time.monotonic() >= deadline:
+                        overrun = True
+                        break
                     try:
-                        raw = q.get(timeout=min(1.0, self.liveness_s))
+                        raw = q.get(timeout=max(0.01, min(1.0, self.liveness_s, deadline - time.monotonic())))
                     except queue.Empty:
                         now = time.monotonic()
                         if p.poll() is not None:              # exited; a stray holder of stdout must not stall us
@@ -340,13 +355,16 @@ class Runner:
                     s = C.classify_event(e.harness, ev, self.quota_used_pct)
                     if s:
                         signals.append(s)
-                if not hung:
+                if not (hung or overrun):
                     try:
-                        p.wait(timeout=self.liveness_s)
+                        p.wait(timeout=max(0.01, min(self.liveness_s, deadline - time.monotonic())))
                     except subprocess.TimeoutExpired:
-                        hung = True
+                        if time.monotonic() >= deadline:
+                            overrun = True
+                        else:
+                            hung = True
             finally:
-                if hung or p.poll() is None:
+                if hung or overrun or p.poll() is None:
                     self._kill(p)
                 # Whatever is left of the harness's process group (a child still holding stdout) goes too.
                 # office.bash's detached jobs run in their own sessions, so they are not touched.
@@ -360,8 +378,12 @@ class Runner:
                     p.stdout.close()
             soft = [s for s in signals if s.soft and s.cls == C.QUOTA]
             done = next((s for s in signals if s.cls == C.OK and not s.soft), None)
-            if hung and done:                       # result already reported; it only hung on shutdown: not a rerun
+            if (hung or overrun) and done:          # result already reported; it only hung on shutdown: not a rerun
                 return done, soft
+            if overrun:
+                limit = self.attempt_max_s if cap == "attempt" else self.job_max_s
+                return C.Signal(C.TIMEOUT, detail=f"{cap} ran past --{cap}-max-s ({limit:g}s); process group "
+                                                  f"killed"), soft
             if hung:
                 return C.Signal(C.HUNG, detail=f"no events for {self.liveness_s:g}s; process group killed"), soft
             err.seek(0, os.SEEK_END)
@@ -397,9 +419,11 @@ class Runner:
                 self._delete_fork(f["session_id"], f["engine"], only_inside_seat=True)
             if leftover:
                 X.write_forks(self.seat_dir, [])
+            self._job_deadline = time.monotonic() + self.job_max_s
             try:
                 return self._job(st, prompt)
             finally:
+                self._job_deadline = None
                 self._forks = {}                             # the fork a job ends on is kept: its record goes
                 self._save_forks()
         finally:
@@ -421,6 +445,8 @@ class Runner:
             retries = hung_retried = 0
             launch: tuple[str, dict] | None = None      # set by a context request: (prompt, resume env)
             while True:
+                if self._job_left() <= 0:
+                    return self._job_timeout(res, e)
                 if launch is not None:
                     p, extra = launch
                 else:
@@ -433,6 +459,8 @@ class Runner:
                     st.set_error(e.key, sig.cls, sig.detail, self.clock())
                 st.save()
                 why = f"{e.key}: {sig.cls}"
+                if sig.cls != C.OK and self._job_left() <= 0:
+                    return self._job_timeout(res, e)
                 if sig.cls == C.OK:
                     req, bad = X.take_request(self.seat_dir)
                     if bad and X.STUCK in bad:                 # cannot be removed: never act on it (no loop)
@@ -459,10 +487,11 @@ class Runner:
                         self.announce(f"stopped on config error, no failover ({e.key}): {sig.detail}")
                     return res
                 if sig.cls == C.RETRY and retries < self.retry_max:
-                    self.sleep(min(self.backoff_max_s, self.backoff_s * (2 ** min(retries, MAX_BACKOFF_EXP))))
+                    self.sleep(max(0.0, min(self.backoff_max_s, self.backoff_s * (2 ** min(retries, MAX_BACKOFF_EXP)),
+                                            self._job_left())))
                     retries += 1
                     continue                                   # the same launch again (a resume stays a resume)
-                if sig.cls == C.CRASH:
+                if sig.cls in (C.CRASH, C.TIMEOUT):
                     break                                      # next engine now; no retry, no cooldown
                 if sig.cls == C.HUNG and not hung_retried:
                     hung_retried = 1
@@ -479,6 +508,15 @@ class Runner:
             if nxt:
                 self.announce(f"engine {e.key} failed ({sig.cls}); switching to {nxt}")
         res.detail = "every engine failed: " + "; ".join(f"{a.engine} {a.cls}" for a in res.attempts)
+        self.announce(res.detail)
+        return res
+
+    def _job_left(self) -> float:
+        return float("inf") if self._job_deadline is None else self._job_deadline - time.monotonic()
+
+    def _job_timeout(self, res: JobResult, e: Engine) -> JobResult:
+        res.status, res.exit_code, res.engine = "timeout", EXIT_TIMEOUT, e.key
+        res.detail = f"job ran past --job-max-s ({self.job_max_s:g}s); stopped, no further launch"
         self.announce(res.detail)
         return res
 
@@ -658,6 +696,10 @@ def _main(argv: list[str] | None) -> int:
     ap.add_argument("--seat-dir", default=os.environ.get("OFFICE_SEAT_ROOT", "/seat"))
     ap.add_argument("--liveness-s", type=_number(float, 0, 7 * DAY, lo_open=True), default=1200,
                     help="no harness event for this long = hung; must exceed OFFICE_BASH_MAX_TIMEOUT_S + 60")
+    ap.add_argument("--attempt-max-s", type=_number(float, 0, 30 * DAY, lo_open=True), default=4 * 3600,
+                    help="wall-clock cap per harness launch (events do not extend it); over it: kill, fail over")
+    ap.add_argument("--job-max-s", type=_number(float, 0, 30 * DAY, lo_open=True), default=12 * 3600,
+                    help="wall-clock cap per job, retries and failovers included; over it: kill, stop (exit 6)")
     ap.add_argument("--retry-max", type=_number(int, 0, 100), default=3)
     ap.add_argument("--backoff-s", type=_number(float, 0, DAY), default=5)
     ap.add_argument("--quota-used-pct", type=_number(float, 0, 100, lo_open=True), default=90)
@@ -704,6 +746,7 @@ def _main(argv: list[str] | None) -> int:
     r = Runner(engines, a.seat_dir, liveness_s=a.liveness_s, retry_max=a.retry_max, backoff_s=a.backoff_s,
                quota_used_pct=a.quota_used_pct, quota_cooldown_s=a.quota_cooldown_s,
                auth_cooldown_s=a.auth_cooldown_s, context_lines=a.context_lines, ctx_max_ops=a.ctx_max_ops,
+               attempt_max_s=a.attempt_max_s, job_max_s=a.job_max_s,
                announce=office_announcer(a.announce_tool, base, a.announce_text_arg))
     # SIGTERM/SIGINT/SIGHUP: kill the harness group, unwind, exit EXIT_STOPPED. Only the main thread may install
     # handlers; the previous ones are restored so an in-process caller (tests) is left as it was.

@@ -657,7 +657,7 @@ Run from the repo root as `(ulimit -c 0; ulimit -v 4000000; timeout 600 nice -n 
 ## 9. runner (engines and failover)
 
 DESIGN section 9. `python -m runner check [--config FILE]` and `python -m runner run [--config FILE]
-[--seat-dir DIR] [--liveness-s] [--retry-max] [--backoff-s] [--quota-used-pct] [--quota-cooldown-s]
+[--seat-dir DIR] [--liveness-s] [--attempt-max-s] [--job-max-s] [--retry-max] [--backoff-s] [--quota-used-pct] [--quota-cooldown-s]
 [--auth-cooldown-s] [--context-lines] [--announce-tool ...] PROMPT`. Stdlib.
 
 - **Config.** One ordered array per seat (TOML): optional `requires = [labels]`, then `[[engines]]` with
@@ -714,6 +714,8 @@ DESIGN section 9. `python -m runner check [--config FILE]` and `python -m runner
   | config | stop and alert, no failover | 2 |
   | task (also the default for anything unexplained) | report, no failover | 1 |
   | hung (no event for `--liveness-s`, default 1200) | kill the group, retry once, then fail over; ok if a success result was already seen | |
+  | timeout: one launch past `--attempt-max-s` (default 14400), events or not | kill the group, fail over, no retry or cooldown; ok if a success result was already seen | |
+  | timeout: the job past `--job-max-s` (default 43200), backoff and failovers included | kill the group, stop, no further launch | 6 |
   | every engine failed or cooling | stop | 3 |
 
   SIGTERM, SIGINT or SIGHUP: the runner SIGKILLs the harness's process group, then exits 5 (`stopped`); every harness
@@ -760,7 +762,6 @@ authenticate the seat.
   children: an office.bash command already running when the runner dies can outlast it, and the next job;
 - runner: a recovered transient signal outranks the final task failure, and broad stderr AUTHN words
   (`401`, `oauth`) can cause needless failover and sponsor alerts (bounded, not loops);
-- runner: no overall time cap per attempt or job;
 - runner: `runner-state.json`, `.runner.lock` and `handover.md` are seat-writable, so the seat can change its
   own cooldowns or forge the end-of-context delimiter in the restart prompt;
 - deploy: `seat@.container` does not yet mount `/run/office/engines.toml`, and there is no keyproxy sidecar
@@ -779,7 +780,7 @@ authenticate the seat.
   a signed body replayed to another path is a 400, but per-endpoint secrets would be stronger;
 - tickets: at `job_timeout_s` the runner gets SIGTERM, kills the harness's group and exits 5. Killing a `podman exec`
   client may not deliver that signal to the runner inside the container [A]; set `job_timeout_s` above the
-  runner's `--job-max-s` so the runner stops itself first;
+  runner's `--job-max-s` so the runner stops itself first (the adapter passes `--job-max-s` a little below it);
 - tickets: the lock probe holds a shared flock for an instant, so a runner started by hand at that same instant
   exits 4 (busy);
 - tickets: after a restart, a job left running is labelled needs-human even if its runner is still alive;

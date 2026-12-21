@@ -18,7 +18,8 @@ from pathlib import Path
 import pytest
 
 from tickets import config as TC
-from tickets.dispatch import Dispatcher, build_prompt, clean_summary, runner_argv, runner_env, spawn_runner
+from tickets.dispatch import (Dispatcher, build_prompt, clean_summary, runner_argv, runner_env, runner_job_max_s,
+                              spawn_runner)
 from tickets.match import choose, lock_held, routing
 from tickets.parse import BadPayload, parse
 from tickets.server import make_handler, signature_ok
@@ -749,3 +750,18 @@ def test_check_build_and_recover_at_startup(world, tmp_path):
         assert [x[0] for x in world.spawns] == ["alpha"]
     finally:
         httpd.server_close()
+
+
+def test_runner_gets_a_job_cap_below_the_adapter_kill(world, tmp_path):
+    rec = tmp_path / "rec.json"
+    script = tmp_path / "fake_runner.py"
+    script.write_text("import json, sys\n"
+                      f"json.dump(sys.argv[1:], open({str(rec)!r}, 'w'))\n")
+    raw = dict(world.raw)
+    raw["seats"] = [dict(raw["seats"][0], runner=[sys.executable, str(script)])] + raw["seats"][1:]
+    s = TC.from_dict(raw).seat("alpha")
+    assert spawn_runner(s, "hello there", runner_env(s, "OPS-7", BOSS), 30) == 0
+    argv = json.loads(rec.read_text())
+    cap = float(argv[argv.index("--job-max-s") + 1])
+    assert 0 < cap < 30 and argv[-2:] == ["--", "hello there"]
+    assert runner_job_max_s(21600) == 21540 and 0 < runner_job_max_s(0.5) < 0.5
