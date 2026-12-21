@@ -160,7 +160,18 @@ for c in (os.path.join(pkg, "node_modules", "@openai", plat, "vendor", triple, "
         -c 'mcp_servers.office.command="python3"' \
         -c "mcp_servers.office.args=$args_json" \
         -c 'mcp_servers.office.default_tools_approval_mode="approve"' \
-        -c "mcp_servers.office.tool_timeout_sec=$(( ${OFFICE_BASH_MAX_TIMEOUT_S:-900} + 60 ))"
+        -c "mcp_servers.office.tool_timeout_sec=$(( ${OFFICE_BASH_MAX_TIMEOUT_S:-900} + 60 ))" \
+        -c 'mcp_servers.office.env_vars=["PYTHONPATH","PYTHONSAFEPATH","PYTHONNOUSERSITE","PYTHONDONTWRITEBYTECODE","OFFICE_SEAT","OFFICE_SEAT_ROOT","OFFICE_GATEWAY_URL","OFFICE_SEAT_JWT_FILE","OFFICE_BASH_TIMEOUT_S","OFFICE_BASH_MAX_TIMEOUT_S","HTTPS_PROXY","HTTP_PROXY","NO_PROXY","https_proxy","http_proxy","no_proxy"]' \
+        -c 'approval_policy="never"'
+    # Checked live 21 Dec 2026 with codex 0.179.0 and a real model in a seat: codex starts MCP servers with a
+    # cleared environment, so without env_vars `python3 -m office_bash.server` found no module and the Office tool
+    # silently never appeared; and its built-in shell (shell_tool, unified_exec) was what the model used instead.
+    # Built-ins that reach outside the MCP are turned off here. code_mode_host stays on: newer models call every
+    # tool, MCP ones included, through its `exec` JavaScript sandbox (no filesystem, no network).
+    for f in shell_tool unified_exec apps plugins remote_plugin browser_use browser_use_external in_app_browser \
+             computer_use image_generation multi_agent; do
+        set -- "$@" --disable "$f"
+    done
     [ -z "$effort" ] || set -- "$@" -c "model_reasoning_effort=\"$effort\""
     ;;
 opencode)
