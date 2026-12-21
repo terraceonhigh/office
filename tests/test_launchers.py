@@ -128,7 +128,8 @@ STUB = """#!/usr/bin/env python3
 import json, os, sys
 json.dump({"argv": [os.path.basename(sys.argv[0])] + sys.argv[1:], "stdin": sys.stdin.read(),
            "CODEX_HOME": os.environ.get("CODEX_HOME"), "OPENCODE_CONFIG": os.environ.get("OPENCODE_CONFIG"),
-           "OPENCODE_CONFIG_CONTENT": os.environ.get("OPENCODE_CONFIG_CONTENT")}, sys.stdout)
+           "OPENCODE_CONFIG_CONTENT": os.environ.get("OPENCODE_CONFIG_CONTENT"),
+           "CLAUDE_CONFIG_DIR": os.environ.get("CLAUDE_CONFIG_DIR")}, sys.stdout)
 """
 
 
@@ -193,4 +194,27 @@ def test_opencode_refuses_global_config_and_drops_inline_override(stubs):
     g.mkdir(parents=True)
     (g / "opencode.json").write_text("{}")
     p, _ = _run("opencode", stubs)
+    assert p.returncode == 2 and p.stdout == ""
+
+
+# Per-seat accounts (latent): sub:<name> selects $root/home/<name> as the vendor login folder.
+def test_sub_auth_selects_per_seat_login_folder(stubs):
+    p, _ = _run("claude", stubs, OFFICE_AUTH="sub:claude-team")
+    assert p.returncode == 0, p.stderr
+    assert json.loads(p.stdout)["CLAUDE_CONFIG_DIR"] == "/seat/home/claude-team"
+    p, _ = _run("codex", stubs, OFFICE_AUTH="sub:chatgpt-team")
+    assert p.returncode == 0, p.stderr
+    assert json.loads(p.stdout)["CODEX_HOME"] == "/seat/home/chatgpt-team"
+
+
+@pytest.mark.parametrize("auth", ["", "none", "key:openrouter"])
+def test_non_sub_auth_keeps_default_login(stubs, auth):
+    p, _ = _run("claude", stubs, OFFICE_AUTH=auth)
+    assert p.returncode == 0, p.stderr
+    assert json.loads(p.stdout)["CLAUDE_CONFIG_DIR"] is None
+
+
+@pytest.mark.parametrize("auth", ["sub:", "sub:../x", "sub:.codex", "sub:a/b", "sub:a b", "bogus"])
+def test_bad_auth_fails_closed(stubs, auth):
+    p, _ = _run("claude", stubs, OFFICE_AUTH=auth)
     assert p.returncode == 2 and p.stdout == ""

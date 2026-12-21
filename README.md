@@ -225,3 +225,20 @@ A stuck command can never stall a seat indefinitely. There are three layers:
 1. **Per call:** `office.bash` kills the command's process group at the model-set `timeout_s`. The seat ceiling `OFFICE_BASH_MAX_TIMEOUT_S` (default 900 s) refuses any call that asks for longer, and nothing runs. Long work is detached (`nohup CMD > LOG 2>&1 &`) and checked in later calls.
 2. **Harness backstop:** the launchers set the harness's own MCP tool timeout to the ceiling + 60 s (Claude `MCP_TOOL_TIMEOUT`, Codex `mcp_servers.office.tool_timeout_sec`). So even a wedged server returns an error to the model instead of blocking the turn.
 3. **Seat:** the container's health check and `Restart=` restart a seat that stops making progress. The seat resumes from its `handover.md`.
+
+## Engines and accounts
+
+A seat lists its engines in one ordered array; the runner fails over down it (quota, auth, crash),
+never rotating accounts of one vendor.
+
+- **Any API or local provider:** `harness = "opencode"`, `model = "<provider>/<model>"`,
+  `auth = "key:<name>"` (or `"none"` for a local server). opencode already speaks 75+ providers
+  via the AI SDK / models.dev catalogue, so Office writes no provider code.
+- **Vendor subscriptions** run only in the vendor's own, unmodified program:
+  `harness = "claude"` or `"codex"` with `auth = "sub:<name>"`. The login lives in
+  `<seat>/home/<name>` (`CLAUDE_CONFIG_DIR` / `CODEX_HOME`), so each seat can be its own
+  Team/Enterprise member. Log a seat in with
+  `launchers/office-seat-login <seat-root> <claude|codex> <name>`, which runs the vendor's own
+  `auth login`. At most one `sub:` per vendor per seat is enforced at config load.
+- Office never proxies subscription traffic and never switches a seat between accounts of the
+  same vendor to dodge limits.

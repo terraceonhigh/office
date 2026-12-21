@@ -1,0 +1,21 @@
+#!/bin/sh
+# office-seat-login <seat-root> <claude|codex> <name>
+# Logs one seat into its own vendor account (e.g. a Team seat), kept in <seat-root>/home/<name>.
+# Runs the vendor's own, unmodified login; Office never sees or stores the credential.
+# Reference it from the seat's engine array as auth = "sub:<name>". One sub per vendor per seat.
+set -eu
+die() { printf 'office-seat-login: %s\n' "$*" >&2; exit 2; }
+[ $# -eq 3 ] || die "usage: office-seat-login <seat-root> <claude|codex> <name>"
+root=$1 vendor=$2 name=$3
+case $root in /*) ;; *) die "seat root must be absolute" ;; esac
+[ -d "$root" ] || die "no such seat root: $root"
+case $name in ''|.*|*[!A-Za-z0-9._-]*) die "name must be [A-Za-z0-9._-] and not start with '.'" ;; esac
+dir=$root/home/$name
+mkdir -p "$dir" && chmod 700 "$dir"
+case $vendor in
+claude) CLAUDE_CONFIG_DIR=$dir; export CLAUDE_CONFIG_DIR
+        claude auth login && claude auth status ;;
+codex)  CODEX_HOME=$dir; export CODEX_HOME
+        codex login && codex login status ;;
+*) die "vendor must be claude or codex (other providers use keys: auth = \"key:<name>\")" ;;
+esac

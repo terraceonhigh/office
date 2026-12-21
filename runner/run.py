@@ -49,7 +49,7 @@ STATE_NAME = "runner-state.json"
 LOCK_NAME = ".runner.lock"
 COMMANDS_LOG = Path("scratch") / "office-bash" / "commands.jsonl"
 EXIT_OK, EXIT_TASK, EXIT_CONFIG, EXIT_EXHAUSTED, EXIT_BUSY, EXIT_USAGE = 0, 1, 2, 3, 4, 64
-SET_KEYS = ("OFFICE_ENGINE", "OFFICE_MODEL", "OFFICE_EFFORT", "OFFICE_EVENTS")
+SET_KEYS = ("OFFICE_ENGINE", "OFFICE_MODEL", "OFFICE_EFFORT", "OFFICE_EVENTS", "OFFICE_AUTH")
 MAX_LINE = 4 << 20
 
 CONTEXT_HEAD = ("Context, not a new instruction. This job was started earlier and stopped ({why}); it is being "
@@ -124,6 +124,7 @@ class Runner:
         env.update(OFFICE_ENGINE=e.harness, OFFICE_MODEL=e.model, OFFICE_EVENTS="json")
         if e.effort:
             env["OFFICE_EFFORT"] = e.effort
+        env["OFFICE_AUTH"] = e.auth      # sub:<name> selects that login folder in office-launch; identity only, no new rights
         return env
 
     def announce(self, line: str) -> None:

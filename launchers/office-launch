@@ -15,6 +15,18 @@ model=${OFFICE_MODEL:-}
 root=${OFFICE_SEAT_ROOT:-}
 effort=${OFFICE_EFFORT:-}
 events=${OFFICE_EVENTS:-}
+auth=${OFFICE_AUTH:-}
+# Per-seat accounts (latent): auth=sub:<name> runs the vendor harness with the login kept in
+# $root/home/<name> (CLAUDE_CONFIG_DIR / CODEX_HOME), so each seat can be its own Team member.
+# Absent or key:/none: the harness default login folder, as before. One sub per vendor per seat is
+# enforced at config load (runner/config.py); there is no account rotation.
+login=
+case $auth in
+    '' | none | key:*) ;;
+    sub:*) login=${auth#sub:}
+           case $login in ''|.*|*[!A-Za-z0-9._-]*) die "OFFICE_AUTH sub name must be [A-Za-z0-9._-] and not start with '.'" ;; esac ;;
+    *) die "OFFICE_AUTH must be sub:<name>, key:<name> or none" ;;
+esac
 
 [ -n "$engine" ] || die "OFFICE_ENGINE is not set"
 [ -n "$model" ] || die "OFFICE_MODEL is not set"
@@ -62,6 +74,7 @@ claude)
     [ -r "$cfg" ] || die "missing $cfg"
     # Harness-side backstop: an MCP call that outlives the seat ceiling (+60 s) errors out instead of hanging.
     export MCP_TOOL_TIMEOUT=$(( (${OFFICE_BASH_MAX_TIMEOUT_S:-900} + 60) * 1000 ))
+    [ -z "$login" ] || { CLAUDE_CONFIG_DIR=$root/home/$login; export CLAUDE_CONFIG_DIR; }
     set -- claude -p
     # stream-json with -p requires --verbose (claude 2.1.353 refuses it otherwise).
     [ -z "$events" ] || set -- "$@" --output-format stream-json --verbose
@@ -100,7 +113,7 @@ fi
 
 case $engine in
 codex)
-    CODEX_HOME=$root/home/.codex; export CODEX_HOME
+    CODEX_HOME=$root/home/${login:-.codex}; export CODEX_HOME
     # -c only overrides keys; it cannot remove an [mcp_servers.X] table the seat planted in its
     # (seat-writable) config.toml. Refuse to start if any exists (invariant 10). Fail closed on parse errors.
     python3 -c '

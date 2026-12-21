@@ -114,7 +114,7 @@ def test_config_loads_ordered_array(tmp_path):
     p.write_text('requires = ["zdr"]\n'
                  '[[engines]]\nharness = "claude"\nmodel = "opus"\nauth = "sub:claude-main"\nlabels = ["zdr", "tee"]\n'
                  '[[engines]]\nharness = "codex"\nmodel = "gpt"\neffort = "low"\nauth = "sub:codex-main"\nlabels = ["zdr"]\n'
-                 '[[engines]]\nharness = "opencode"\nmodel = "humboldt/qwen"\nauth = "none"\nlabels = ["zdr", "onprem"]\n'
+                 '[[engines]]\nharness = "opencode"\nmodel = "local/qwen"\nauth = "none"\nlabels = ["zdr", "onprem"]\n'
                  '[[engines]]\nharness = "claude"\nmodel = "sonnet"\nauth = "key:anthropic-office"\nlabels = ["zdr"]\n')
     c = load(p)
     assert [e.harness for e in c.engines] == ["claude", "codex", "opencode", "claude"]
@@ -451,7 +451,7 @@ def test_same_env_for_every_engine_nothing_added(rig):
                                {"harness": "codex", "model": "b", "auth": "key:openai", "effort": "low"},
                                {"harness": "opencode", "model": "c", "auth": "none"}]})
     r = Runner(c, rig.seat, env=base)
-    allowed = {"OFFICE_ENGINE", "OFFICE_MODEL", "OFFICE_EFFORT", "OFFICE_EVENTS"}
+    allowed = {"OFFICE_ENGINE", "OFFICE_MODEL", "OFFICE_EFFORT", "OFFICE_EVENTS", "OFFICE_AUTH"}
     for e in c.engines:
         env = r.engine_env(e)
         changed = {k for k in set(env) | set(base) if env.get(k) != base.get(k)}
@@ -561,3 +561,11 @@ def test_credentials_in_error_text_are_redacted(rig):
     assert not any("SENTINEL" in x for x in rig.lines) and "SENTINEL" not in json.dumps(res.as_dict())
     assert any("[redacted]" in x for x in rig.lines)
     assert "SENTINEL" not in C.redact("Authorization: Bearer abcdefghijklmnopSENTINELxyz")
+
+
+def test_auth_passed_to_launcher_as_identity_only(rig):
+    c = from_dict({"engines": [{"harness": "claude", "model": "a", "auth": "sub:claude-team"},
+                               {"harness": "opencode", "model": "c", "auth": "key:openrouter"}]})
+    r = Runner(c, rig.seat, env=dict(rig.env, OFFICE_AUTH="sub:stale"))
+    assert r.engine_env(c.engines[0])["OFFICE_AUTH"] == "sub:claude-team"
+    assert r.engine_env(c.engines[1])["OFFICE_AUTH"] == "key:openrouter"
