@@ -41,10 +41,11 @@ from pathlib import Path
 
 import grpc
 from google.protobuf import json_format
+from google.protobuf.struct_pb2 import Struct
 
 from .bench import FileBench
 from .core import CallRequest, Gate, parse_call_params
-from .court import SELF_TARGET
+from .court import LIFT_MARK, SELF_TARGET
 from .notify import webhook_notifier
 from .policy import DirPolicySource
 from .store import Store
@@ -122,6 +123,12 @@ class ExtMcpService(pb_grpc.ExtMcpServicer):
                           target=request.service_names[0], tool=tool, arguments=arguments,
                           session_id=_meta_str(meta, "session"), exposed_name=_meta_str(meta, "exposed_name"))
         d = self.gate.decide(req)
+        if d.verdict == "allow" and d.lift_id:
+            # a lifted absolute deny entry: its gateway rule (deploy.check_config, LIFT_MARK) requires this mark,
+            # which only a tools/call Pass from the gate can carry; tools/list never has it, so the tool stays hidden
+            md = Struct()
+            md.update({LIFT_MARK: d.lift_id})
+            return pb.McpRequestResult(**{"pass": pb.Pass(), "metadata": md})
         if d.verdict == "allow":
             return pb.McpRequestResult(**{"pass": pb.Pass()})
         if d.verdict == "pending":

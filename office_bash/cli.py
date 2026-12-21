@@ -10,7 +10,7 @@
     office petition CALL_ID --text REASON                 ask the court to lift an appealable deny for that call
     office appeal CASE_ID --text REASON                   one appeal per case, to the appellate panel
     office docket                                         (a seat that sits as justice or clerk) cases to rule on
-    office rule CASE_ID deny|leave|precedent [--outcome allow|deny] [--vary A,B] --reason TEXT
+    office rule CASE_ID deny|leave|precedent|refer [--outcome allow|deny] [--vary A,B] [--hash H] --reason TEXT
 
 The court commands go to the gateway's reserved `office` target, which the gate answers itself (SPEC 3.7). They
 print the gate's JSON answer; exit 0 done, 2 refused, 4 gateway unreachable or bad response.
@@ -321,17 +321,18 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("warrants", help="your live warrants (standing approvals)")
     sub.add_parser("cases", help="your cases before the court")
     sub.add_parser("docket", help="cases you sit on as a justice or clerk")
-    pt = sub.add_parser("petition", help="petition the court against an appealable deny")
+    pt = sub.add_parser("petition", help="petition the court against a deny entry (appealable, or absolute where a higher court may lift it)")
     pt.add_argument("call_id", type=int)
     pt.add_argument("--text", required=True, help="the reason (required, stored as data)")
-    apl = sub.add_parser("appeal", help="appeal a court's refusal to the appellate panel (once)")
+    apl = sub.add_parser("appeal", help="appeal a court's refusal to the next court up (once per court)")
     apl.add_argument("case_id")
     apl.add_argument("--text", required=True)
     rl = sub.add_parser("rule", help="rule or give an advisory opinion on a case on your docket")
     rl.add_argument("case_id")
-    rl.add_argument("verb", choices=("deny", "leave", "precedent"))
+    rl.add_argument("verb", choices=("deny", "leave", "precedent", "refer"))
     rl.add_argument("--outcome", choices=("allow", "deny"))
     rl.add_argument("--vary", default="")
+    rl.add_argument("--hash", default=None, help="the case's request_hash (required to vote to lift an absolute deny)")
     rl.add_argument("--reason", default="")
     a = ap.parse_args(argv)
     if a.cmd == "context":
@@ -382,6 +383,8 @@ def court_args(a) -> dict:
         vary = [x.strip() for x in a.vary.split(",") if x.strip()]
         if vary:
             out["vary"] = vary
+        if getattr(a, "hash", None):
+            out["request_hash"] = a.hash
         return out
     return {}
 

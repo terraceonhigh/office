@@ -52,6 +52,7 @@ class Decision:
     approval_id: str | None = None
     audit_id: int | None = None
     case_id: str | None = None
+    lift_id: str | None = None   # a lifted absolute deny (invariant 20): the adapter marks the Pass for the gateway
 
     @property
     def allowed(self) -> bool:
@@ -213,7 +214,8 @@ class Gate:
         if not isinstance(req.target, str) or not isinstance(req.tool, str):
             raise _Deny("bad target or tool")
         rule = policy.tool(req.target, req.tool)
-        if rule is None or (rule.mode == "deny" and not rule.appealable):
+        absolute = rule is not None and rule.mode == "deny" and not rule.appealable
+        if rule is None or (absolute and not self._lifts_configured()):
             raise _Deny("tool not allowed")
         bench = key = None
         if self.bench is not None and rule.mode in ("gate", "deny"):
@@ -246,13 +248,20 @@ class Gate:
         new_case = None
         with self.store.transaction() as conn:
             verdict, reason, approval_id, approver = None, None, None, None
-            auth = {"warrant_id": None, "warrant_hash": None, "case_id": None, "precedent_id": None}
+            auth = {"warrant_id": None, "warrant_hash": None, "case_id": None, "precedent_id": None,
+                    "autonomous": None}
             # invariant 5: any policy change voids this seat's open approvals, whatever the tool's mode
             conn.execute(
                 "UPDATE approvals SET status = 'void', reason = 'policy changed' WHERE actor = ? "
                 "AND status IN ('pending','approved') AND policy_version != ?", (actor, v_))
             # 7.1 caps: allowed audit rows for this actor, any session, inside the window, plus this call
+            lift_caps = False                  # a lift that names a cap override (allow_cap_override)
+            if absolute and caps:
+                lf, st = court.find_lift(conn, now, key, bench, actor, h, v_)
+                lift_caps = st == "ok" and lf["cap_override"]
             for c in caps:
+                if lift_caps:
+                    break
                 rows = conn.execute(
                     "SELECT target, tool, arguments_json FROM audit "
                     "WHERE actor = ? AND verdict = 'allow' AND ts > ?",
@@ -276,6 +285,8 @@ class Gate:
             elif verdict is None and bench is not None:
                 verdict, reason, approval_id, approver, new_pending, new_case = self._court_path(
                     conn, now, bench, key, policy, rule, req, actor, subject, h, v_, args, args_json, auth)
+                if auth.get("lift") and verdict == "allow" and lift_caps:
+                    auth["lift_caps"] = True
             elif verdict is None and rule.mode == "deny":     # appealable, but no bench: no court to petition
                 verdict, reason = "deny", "tool not allowed"
             elif verdict is None:  # gate mode
@@ -316,6 +327,18 @@ class Gate:
             if auth["warrant_id"] and verdict == "allow":
                 subject = auth.pop("grantor")              # on whose authority: the warrant's grantor
             auth.pop("grantor", None)
+            lift = auth.pop("lift", None)
+            auth.pop("lift_caps", None)
+            if bench is not None and verdict in ("allow", "deny") and auth.get("case_id"):
+                # decided without any human (fully autonomous mode, or agents_bind): marked on the audit row
+                auth["autonomous"] = int(bool(lift["autonomous"]) if lift is not None and verdict == "allow"
+                                         else court.case_autonomous(conn, auth["case_id"]))
+            if lift is not None and verdict == "allow":    # on whose authority: the court that lifted it
+                subject = f"{lift['court']}:{lift['case_id']}"
+                approver = ",".join(lift["ayes"])
+                reason += f" (ayes {len(lift['ayes'])}/{len(lift['eligible'])}, quorum {lift['quorum']}" + \
+                    (", cap override" if lift["cap_override"] else "") + \
+                    (", autonomous: no human vote" if lift.get("autonomous") else "") + ")"
             audit_row = self._audit_row(req, now, actor, subject, approver, args_json, h, v_, verdict, reason,
                                         approval_id, cap_amount if verdict == "allow" else None, auth)
             audit_id = self.store.append_audit(audit_row, conn=conn)
@@ -329,7 +352,18 @@ class Gate:
             self._notify(view)
         if case_view is not None:
             self._notify({"kind": "case", **case_view, "notice": court.DATA_NOTICE})
-        return Decision(verdict, reason, h, v_, approval_id, audit_id, auth.get("case_id"))
+        return Decision(verdict, reason, h, v_, approval_id, audit_id, auth.get("case_id"),
+                        lift["lift_id"] if lift is not None and verdict == "allow" else None)
+
+    def _lifts_configured(self) -> bool:
+        """Does any court on the bench hold the power to lift an absolute deny? Unreadable bench: no (the call is then
+        refused exactly as without a bench)."""
+        if self.bench is None:
+            return False
+        try:
+            return self.bench.bench().lifts_absolute
+        except Exception:  # noqa: BLE001
+            return False
 
     def _court_path(self, conn, now, bench, key, policy, rule, req, actor, subject, h, v_, args, args_json, auth):
         """Ask-list and appealable deny-list calls when a bench is configured (SPEC 3.7). Returns
@@ -337,6 +371,8 @@ class Gate:
         court.sweep(conn, now, bench, self.policies)
         conn.execute("UPDATE approvals SET status = 'void', reason = 'policy changed' WHERE actor = ? "
                      "AND status IN ('pending','approved') AND policy_version != ?", (actor, v_))
+        if rule.mode == "deny" and not rule.appealable:
+            return self._absolute_path(conn, now, bench, key, req, actor, subject, h, v_, args, auth)
         # 1. one-time leave (a human approval, or a court's leave) for exactly this request: consume it
         row = conn.execute("SELECT * FROM approvals WHERE request_hash = ? AND policy_version = ? "
                            "AND status IN ('pending','approved')", (h, v_)).fetchone()
@@ -421,6 +457,42 @@ class Gate:
                                warrant_id=ambiguous["warrant_id"] if ambiguous else None)
         auth["case_id"] = case["case_id"]
         return "pending", "approval pending", approval_id, None, approval_id, case["case_id"]
+
+    def _absolute_path(self, conn, now, bench, key, req, actor, subject, h, v_, args, auth):
+        """An absolute deny entry, on a bench where a higher court may lift one (invariant 20). Only a verified,
+        in-time lift for exactly this request (or an allow precedent that court may set) lets it run; nothing a
+        single identity does can. Ask-list machinery (approvals, warrants, trial referral) never applies here."""
+        lift, st = court.find_lift(conn, now, key, bench, actor, h, v_)
+        if st == "ok":
+            if not court.consume_lift(conn, now, lift["lift_id"]):
+                return "deny", "lift already used", None, None, None, None
+            auth.update(case_id=lift["case_id"], lift=lift)
+            return "allow", f"lifted by the {lift['court']} court", None, None, None, None
+        if st == "cooling":
+            auth["case_id"] = lift["case_id"]
+            return "pending", f"lifted by the {lift['court']} court; cooling off until {lift['not_before']}", \
+                None, None, None, None
+        p = court.find_precedent(conn, key, actor, subject, req.target, req.tool, v_, args, {}, outcome="deny")
+        if p is not None:
+            auth.update(precedent_id=p["precedent_id"], case_id=p["case_id"])
+            return "deny", f"precedent {p['precedent_id']}: refused", None, None, None, None
+        p = court.find_precedent(conn, key, actor, subject, req.target, req.tool, v_, args, {}, outcome="allow")
+        if p is not None and court.absolute_precedent_ok(conn, now, bench, p):
+            auth.update(precedent_id=p["precedent_id"], case_id=p["case_id"])
+            return "allow", f"precedent {p['precedent_id']} (absolute entry)", None, p["created_by"], None, None
+        c = conn.execute("SELECT case_id FROM cases WHERE request_hash=? AND policy_version=? AND stage='appeal' "
+                         "AND status='open' ORDER BY created_at DESC LIMIT 1", (h, v_)).fetchone()
+        if c is not None:
+            auth["case_id"] = c["case_id"]
+            return "pending", f"before a higher court (case {c['case_id']})", None, None, None, None
+        c = conn.execute("SELECT case_id FROM cases WHERE request_hash=? AND policy_version=? AND status='decided' "
+                         "AND outcome='deny' ORDER BY decided_at DESC LIMIT 1", (h, v_)).fetchone()
+        if c is not None:
+            auth["case_id"] = c["case_id"]
+            return "deny", f"refused by court case {c['case_id']} (appeal: office appeal {c['case_id']})", \
+                None, None, None, None
+        return "deny", "deny entry (absolute): only a higher court can lift it; petition with office petition " \
+            "<call_id> --text REASON", None, None, None, None
 
     @staticmethod
     def _audit_row(req, now, actor, subject, approver, args_json, h, version, verdict, reason, approval_id,
@@ -592,17 +664,55 @@ class Gate:
                         "revoked_at": r["revoked_at"], "revoked_by": r["revoked_by"]})
         return out
 
-    def rule(self, case_id, judge, verb, outcome=None, vary=None, reason="", *, via="cli") -> dict:
+    def rule(self, case_id, judge, verb, outcome=None, vary=None, reason="", *, via="cli", request_hash=None,
+             cap_override=False) -> dict:
         bench, key, now = self._court()
         with self.store.transaction() as conn:
-            return court.rule(conn, now, key, bench, self.policies, case_id, judge, verb, outcome, vary, reason,
-                              via=via)
+            out = court.rule(conn, now, key, bench, self.policies, case_id, judge, verb, outcome, vary, reason,
+                             via=via, request_hash=request_hash, cap_override=cap_override)
+            notices = self._court_notices(conn, now, case_id)
+        for n in notices:
+            self._notify(n)
+        return out
+
+    def withdraw(self, case_id, member, reason="") -> dict:
+        bench, key, now = self._court()
+        with self.store.transaction() as conn:
+            out = court.withdraw(conn, now, key, bench, self.policies, case_id, member, reason)
+            notices = self._court_notices(conn, now, case_id)
+        for n in notices:
+            self._notify(n)
+        return out
+
+    def lifts(self, status="live") -> list[dict]:
+        """Lifts of absolute deny entries, with their verified bodies ('verified' False on a bad signature)."""
+        _, key, _ = self._court()
+        return [{**json.loads(r["body_json"]), "status": r["status"], "closed_at": r["closed_at"],
+                 "verified": court.verify(key, r["body_json"], r["sig"])}
+                for r in self.store.rows("lifts", "status = ?" if status else "", (status,) if status else (),
+                                         "created_at")]
+
+    @staticmethod
+    def _court_notices(conn, now, case_id) -> list[dict]:
+        """Webhook bodies for what a ruling just did: a case referred up (kind case) and a lift granted (kind
+        lift). The body says which court and which members sit, so a chat adapter can notify each."""
+        out = []
+        for r in conn.execute("SELECT * FROM cases WHERE parent_id=? AND created_at=?", (case_id, now)):
+            out.append(Gate._case_notice(dict(r)))
+        for r in conn.execute("SELECT body_json FROM lifts WHERE case_id=? AND created_at=?", (case_id, now)):
+            out.append({"kind": "lift", **json.loads(r[0]), "notice": court.DATA_NOTICE})
+        return out
+
+    @staticmethod
+    def _case_notice(case: dict) -> dict:
+        return {"kind": "case", **case, "court": court.court_of(case), "members": json.loads(case["bench_json"]),
+                "notice": court.DATA_NOTICE}
 
     def appeal(self, case_id, party, text="") -> dict:
         bench, _, now = self._court()
         with self.store.transaction() as conn:
             out = court.appeal(conn, now, bench, self.policies, case_id, party=party, text=text)
-        self._notify({"kind": "case", **out, "notice": court.DATA_NOTICE})
+        self._notify(self._case_notice(out))
         return out
 
     def petition(self, call_id, actor, text) -> dict:
@@ -611,7 +721,7 @@ class Gate:
             raise ValueError("call_id must be an integer (the call_id from the refusal)")
         with self.store.transaction() as conn:
             out = court.petition(conn, now, bench, self.policies, call_id, actor, text, None)
-        self._notify({"kind": "case", **out, "notice": court.DATA_NOTICE})
+        self._notify(self._case_notice(out))
         return out
 
     def sovereign(self, case_id, by, verb, outcome=None, vary=None, reason="") -> dict:
@@ -679,7 +789,7 @@ class Gate:
                 raise ValueError(f"unknown office tool {tool!r}; one of {list(self.SELF_TOOLS)}")
             a = arguments if isinstance(arguments, dict) else {}
             allowed = {"warrants": set(), "cases": set(), "docket": set(), "petition": {"call_id", "text"},
-                       "appeal": {"case_id", "text"}, "rule": {"case_id", "verb", "outcome", "vary", "reason"}}[tool]
+                       "appeal": {"case_id", "text"}, "rule": {"case_id", "verb", "outcome", "vary", "reason", "request_hash"}}[tool]
             if set(a) - allowed:
                 raise ValueError(f"unexpected arguments {sorted(set(a) - allowed)}")
             if tool == "warrants":
@@ -689,7 +799,8 @@ class Gate:
             elif tool == "cases":
                 self._court()
                 res = [{k: r[k] for k in ("case_id", "kind", "stage", "parent_id", "status", "outcome", "tool",
-                                          "target", "call_audit_id", "created_at", "deadline")}
+                                          "target", "call_audit_id", "created_at", "deadline", "court",
+                                          "absolute", "request_hash")}
                        for r in self.store.rows("cases", "actor = ?", (actor,), "created_at")]
             elif tool == "docket":
                 res = self.docket(judge=actor)
@@ -700,8 +811,9 @@ class Gate:
                 res = self.appeal(str(a.get("case_id")), actor, a.get("text"))
                 res = {"case_id": res["case_id"], "status": res["status"]}
             else:
+                rh = a.get("request_hash")
                 res = self.rule(str(a.get("case_id")), actor, a.get("verb"), a.get("outcome"), a.get("vary"),
-                                a.get("reason", ""), via="seat")
+                                a.get("reason", ""), via="seat", request_hash=rh if isinstance(rh, str) else None)
                 res = {"case_id": res["case_id"], "status": res["status"], "outcome": res["outcome"]}
             return {"ok": True, "result": res}
         except ValueError as e:

@@ -11,7 +11,12 @@ Warrants and courts (SPEC 3.7; need --bench / OFFICE_BENCH_FILE and --key / OFFI
                             [--irrevocable] [--note TEXT]
   office-gate warrant list [--grantee SEAT] [--live] | show ID | revoke ID --as PRINCIPAL [--reason TEXT]
   office-gate adjudicate list [--as JUDGE] [--status open|all] | show CASE
-  office-gate adjudicate rule CASE deny|leave|precedent --as JUDGE [--outcome allow|deny] [--vary A,B] [--reason T]
+  office-gate adjudicate rule CASE deny|leave|precedent|refer --as JUDGE [--outcome allow|deny] [--vary A,B]
+                            [--hash REQUEST_HASH] [--cap-override] [--reason T]
+                            (a trial ruling, or one member's vote on an appellate or supreme case; a vote to lift
+                            an absolute deny must name the case's exact --hash)
+  office-gate adjudicate withdraw CASE --as MEMBER [--reason T]          (withdraw your aye before it is used)
+  office-gate adjudicate lifts [--all]                                    (lifts of absolute deny entries)
   office-gate adjudicate appeal CASE --as PRINCIPAL [--text TEXT]        (the office appeals a grant)
   office-gate adjudicate sovereign CASE deny|leave|precedent --as PRINCIPAL [--outcome] [--vary] [--reason]
   office-gate precedent list [--seat SEAT] [--all] | overrule ID --as PRINCIPAL [--reason T] | export [--min-count N]
@@ -90,11 +95,21 @@ def _parser() -> argparse.ArgumentParser:
     for name in ("rule", "sovereign"):
         r = a.add_parser(name)
         r.add_argument("case")
-        r.add_argument("verb", choices=("deny", "leave", "precedent"))
+        r.add_argument("verb", choices=("deny", "leave", "precedent", "refer") if name == "rule"
+                       else ("deny", "leave", "precedent"))
+        if name == "rule":
+            r.add_argument("--hash", dest="request_hash", help="the case's request_hash, as shown by adjudicate show")
+            r.add_argument("--cap-override", action="store_true",
+                           help="this aye also lifts the seat's caps for the one call (allow_cap_override)")
         r.add_argument("--as", dest="who", required=True)
         r.add_argument("--outcome", choices=("allow", "deny"))
         r.add_argument("--vary", default="", help="comma-separated argument names the precedent generalises over")
         r.add_argument("--reason", default="")
+    aw = a.add_parser("withdraw")
+    aw.add_argument("case")
+    aw.add_argument("--as", dest="who", required=True)
+    aw.add_argument("--reason", default="")
+    a.add_parser("lifts").add_argument("--all", action="store_true")
     aa = a.add_parser("appeal")
     aa.add_argument("case")
     aa.add_argument("--as", dest="who", required=True)
@@ -149,7 +164,12 @@ def _court_cmd(args, gate, store):
                 raise ValueError("no such case")
             return out
         if args.sub == "rule":
-            return gate.rule(args.case, args.who, args.verb, args.outcome, vary, args.reason, via="cli")
+            return gate.rule(args.case, args.who, args.verb, args.outcome, vary, args.reason, via="cli",
+                             request_hash=args.request_hash, cap_override=args.cap_override)
+        if args.sub == "withdraw":
+            return gate.withdraw(args.case, args.who, args.reason)
+        if args.sub == "lifts":
+            return gate.lifts(status=None if args.all else "live")
         if args.sub == "sovereign":
             return gate.sovereign(args.case, args.who, args.verb, args.outcome, vary, args.reason)
         return gate.appeal(args.case, args.who, args.text)

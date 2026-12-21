@@ -24,16 +24,17 @@ TOOLS = [
      "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}},
     {"name": "docket", "description": "Cases you sit on as a justice or clerk.",
      "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}},
-    {"name": "petition", "description": "Petition the court against an appealable deny (call_id from the refusal).",
+    {"name": "petition", "description": "Petition the court against a deny entry (call_id from the refusal).",
      "inputSchema": {"type": "object", "properties": {"call_id": {"type": "integer"}, "text": _S},
                      "required": ["call_id", "text"], "additionalProperties": False}},
-    {"name": "appeal", "description": "Appeal a court's refusal to the appellate panel (once per case).",
+    {"name": "appeal", "description": "Appeal a court's refusal to the next court up (once per court).",
      "inputSchema": {"type": "object", "properties": {"case_id": _S, "text": _S},
                      "required": ["case_id", "text"], "additionalProperties": False}},
     {"name": "rule", "description": "Rule (or give an advisory opinion) on a case on your docket.",
      "inputSchema": {"type": "object", "properties": {
-         "case_id": _S, "verb": {"enum": ["deny", "leave", "precedent"]}, "outcome": {"enum": ["allow", "deny"]},
-         "vary": {"type": "array", "items": _S}, "reason": _S},
+         "case_id": _S, "verb": {"enum": ["deny", "leave", "precedent", "refer"]},
+         "outcome": {"enum": ["allow", "deny"]}, "vary": {"type": "array", "items": _S}, "reason": _S,
+         "request_hash": _S},
          "required": ["case_id", "verb"], "additionalProperties": False}},
 ]
 

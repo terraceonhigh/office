@@ -45,7 +45,17 @@ log = logging.getLogger("gate.bench")
 ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._@+-]{0,127}")
 TAG_RE = re.compile(r"(role:(principal|sysadmin))|(justice:[A-Za-z0-9*?._-]{1,64})")
 KINDS = ("human", "agent")
-_TOP = {"court", "identities", "tiers", "classes", "conflicts"}
+_TOP = {"court", "identities", "tiers", "classes", "conflicts", "courts", "autonomy_acknowledged"}
+# The court graph (SPEC 3.7): any number of courts, each with a jurisdiction, a bench, powers and an optional court it
+# appeals to. Without [[courts]] the bench synthesises the core court (one "trial" court, plus "appellate" when
+# court.panel_size > 0), which is exactly the behaviour before the graph existed.
+_COURT = {"name", "jurisdiction", "bench", "panel_size", "quorum", "powers", "binding", "appeals_to", "first_instance",
+          "cooling_off_s", "allow_cap_override", "absolute_precedent", "ttl_s", "on_timeout", "clerks"}
+POWERS = ("deny", "leave", "precedent", "overturn_deny", "lift_absolute")
+BINDING = ("human", "any")
+AUTONOMY_ACK = "no human review; I accept the consequences"
+SELECTOR_RE = re.compile(r"(role:(principal|sysadmin))|(justice:[A-Za-z0-9*?._-]{1,64})|"
+                         r"([A-Za-z0-9][A-Za-z0-9._@+-]{0,127})")
 _IDENT = {"id", "kind", "tags", "lineage", "tier"}
 _TIER = {"name", "sla_s", "on_timeout"}
 _CLASS = {"name", "tools", "arg", "min", "max", "values", "trial_tier", "appeal_tier", "agents_bind"}
@@ -58,6 +68,11 @@ COURT_DEFAULTS = {"trial_ttl_s": 86400.0, "appeal_ttl_s": 259200.0, "panel_size"
                   "petition_min_reason": 40, "text_max": 4000, "clerks": 0, "max_open_per_seat": 20,
                   "principal_fallback": True, "reports": False}
 KEY_MIN_BYTES = 32
+_LIFT_OFF = {"cooling_off_s": 0.0, "allow_cap_override": False, "absolute_precedent": False}
+
+
+def t_fi(raw, name):
+    return next((t.get("first_instance") for t in raw if isinstance(t, dict) and t.get("name") == name), None)
 
 
 class BenchError(ValueError):
@@ -175,6 +190,192 @@ class Bench:
                 for k, v in conflicts.items()):
             raise BenchError("bench.conflicts: a table of seat = [identity ids]")
         self.conflicts = {norm_id(k): {norm_id(x) for x in v} for k, v in conflicts.items()}
+        self.autonomy_ack = d.get("autonomy_acknowledged")
+        if self.autonomy_ack is not None and self.autonomy_ack != AUTONOMY_ACK:
+            raise BenchError(f"bench.autonomy_acknowledged: must be exactly {AUTONOMY_ACK!r}")
+        self.courts = self._courts(d.get("courts"))
+
+    # -- the court graph ---------------------------------------------------------------------------------------- #
+    def _courts(self, raw) -> dict:
+        c = self.court
+        if raw is None:
+            out = {"trial": {"name": "trial", "legacy": True, "jurisdiction": ["*"], "panel_size": 1,
+                             "powers": {"deny", "leave", "precedent"}, "binding": "human",
+                             "appeals_to": "appellate" if c["panel_size"] else None, "first_instance": True,
+                             "tally": "single", "quorum": 1, **_LIFT_OFF}}
+            if c["panel_size"]:
+                out["appellate"] = {"name": "appellate", "legacy": True, "jurisdiction": ["*"],
+                                    "panel_size": c["panel_size"], "powers": set(POWERS) - {"lift_absolute"},
+                                    "binding": "human", "appeals_to": None, "first_instance": False,
+                                    "tally": "full", "quorum": c["panel_size"] // 2 + 1, **_LIFT_OFF}
+            return out
+        if c["panel_size"]:
+            raise BenchError("bench: court.panel_size and [[courts]] don't mix; give the appellate court its own "
+                             "[[courts]] entry")
+        if not isinstance(raw, list) or not raw:
+            raise BenchError("bench.courts: a non-empty list of tables")
+        out: dict = {}
+        for i, t in enumerate(raw):
+            where = f"courts[{i}]"
+            if not isinstance(t, dict) or set(t) - _COURT:
+                raise BenchError(f"{where}: unknown keys {sorted(set(t) - _COURT) if isinstance(t, dict) else t!r}")
+            name = t.get("name")
+            if not isinstance(name, str) or not ID_RE.fullmatch(name):
+                raise BenchError(f"{where}.name: must match {ID_RE.pattern}")
+            if name in out:
+                raise BenchError(f"{where}.name: duplicate court {name!r}")
+            jur = t.get("jurisdiction")
+            if not isinstance(jur, list) or not jur or not all(
+                    isinstance(j, str) and (re.fullmatch(r"class:[A-Za-z0-9._-]+", j) or
+                                            re.fullmatch(r"[^\s]+", j)) for j in jur):
+                raise BenchError(f"{where}.jurisdiction: a non-empty list of 'target.tool' globs or class:<name>")
+            for j in jur:
+                if j.startswith("class:") and j[6:] not in {k["name"] for k in self.classes} | {"default"}:
+                    raise BenchError(f"{where}.jurisdiction: unknown class {j[6:]!r}")
+            sel = t.get("bench")
+            if not isinstance(sel, list) or not sel or not all(isinstance(s, str) and SELECTOR_RE.fullmatch(s)
+                                                              for s in sel):
+                raise BenchError(f"{where}.bench: a non-empty list of identity ids or tags")
+            members = self._select(sel)
+            if not members:
+                raise BenchError(f"{where}.bench: selects no identity")
+            ps = t.get("panel_size", 1)
+            if ps != "all" and (not isinstance(ps, int) or isinstance(ps, bool) or ps < 1 or ps % 2 == 0):
+                raise BenchError(f"{where}.panel_size: 1, an odd number, or \"all\"")
+            size = len(members) if ps == "all" else ps
+            q = t.get("quorum", "majority")
+            if q == "majority":
+                q = size // 2 + 1
+            if not isinstance(q, int) or isinstance(q, bool) or not 1 <= q <= size:
+                raise BenchError(f"{where}.quorum: \"majority\" or an integer from 1 to {size}")
+            powers = t.get("powers", ["deny", "leave", "precedent"])
+            if not isinstance(powers, list) or not set(powers) <= set(POWERS):
+                raise BenchError(f"{where}.powers: a list of {POWERS}")
+            binding = t.get("binding", "human")
+            if binding not in BINDING:
+                raise BenchError(f"{where}.binding: one of {BINDING}")
+            if binding == "human" and not any(m.human for m in members):
+                raise BenchError(f"{where}: binding = \"human\" but its bench selects no human")
+            if "lift_absolute" in powers and binding == "any" and self.autonomy_ack != AUTONOMY_ACK:
+                raise BenchError(f"{where}: agent votes that lift absolute denies need autonomy_acknowledged = "
+                                 f"{AUTONOMY_ACK!r} at the top of the bench file (fully autonomous mode)")
+            app = t.get("appeals_to")
+            if app is not None and (not isinstance(app, str) or app == name):
+                raise BenchError(f"{where}.appeals_to: another court's name")
+            fi = t.get("first_instance")
+            if fi is not None and not isinstance(fi, bool):
+                raise BenchError(f"{where}.first_instance: a boolean")
+            cfg = {"name": name, "legacy": False, "jurisdiction": list(jur), "selectors": list(sel),
+                   "panel_size": ps, "quorum": q, "powers": set(powers), "binding": binding, "appeals_to": app,
+                   "first_instance": fi, "tally": "single" if ps == 1 else "quorum", "members_n": len(members)}
+            for k, dflt in _LIFT_OFF.items():
+                v = t.get(k, dflt)
+                if k == "cooling_off_s":
+                    if not isinstance(v, (int, float)) or isinstance(v, bool) or not 0 <= v < 1e9:
+                        raise BenchError(f"{where}.cooling_off_s: seconds >= 0")
+                    v = float(v)
+                elif not isinstance(v, bool):
+                    raise BenchError(f"{where}.{k}: a boolean")
+                cfg[k] = v
+            ttl = t.get("ttl_s")
+            if ttl is not None and (not isinstance(ttl, (int, float)) or isinstance(ttl, bool) or not 0 < ttl < 1e9):
+                raise BenchError(f"{where}.ttl_s: a positive number")
+            cfg["ttl_s"] = None if ttl is None else float(ttl)
+            ot = t.get("on_timeout", "pending")
+            if ot not in ON_TIMEOUT or (ot == "escalate" and app is None):
+                raise BenchError(f"{where}.on_timeout: one of {ON_TIMEOUT} (escalate needs appeals_to; never allow)")
+            cfg["on_timeout"] = ot
+            cl = t.get("clerks", c["clerks"])
+            if not isinstance(cl, int) or isinstance(cl, bool) or cl < 0:
+                raise BenchError(f"{where}.clerks: an integer >= 0")
+            cfg["clerks"] = cl
+            out[name] = cfg
+        targets = {cfg["appeals_to"] for cfg in out.values() if cfg["appeals_to"]}
+        for cfg in out.values():
+            if cfg["appeals_to"] and cfg["appeals_to"] not in out:
+                raise BenchError(f"court {cfg['name']}: appeals_to {cfg['appeals_to']!r} is not a court")
+            seen, cur = {cfg["name"]}, cfg["appeals_to"]
+            while cur:
+                if cur in seen:
+                    raise BenchError(f"court {cfg['name']}: the appeals_to chain has a cycle")
+                seen.add(cur)
+                cur = out[cur]["appeals_to"]
+            if cfg["first_instance"] is None:
+                cfg["first_instance"] = cfg["name"] not in targets
+            if "lift_absolute" in cfg["powers"] and cfg["name"] not in targets and t_fi(raw, cfg["name"]) is not True:
+                raise BenchError(f"court {cfg['name']}: lift_absolute on a court no appeal reaches needs "
+                                 "first_instance = true (an explicit choice to hear absolute petitions directly)")
+        if not any(cfg["first_instance"] for cfg in out.values()):
+            raise BenchError("bench.courts: no court of first instance")
+        return out
+
+    def _select(self, selectors) -> list[Identity]:
+        sel = set(selectors)
+        ids = {norm_id(x) for x in selectors}
+        return sorted((i for i in self.identities.values() if norm_id(i.id) in ids or sel & i.tags),
+                      key=lambda i: norm_id(i.id))
+
+    def members(self, court: str, target: str) -> list[Identity]:
+        """The bench a court draws from: its selectors, or (the synthesised core court) the target's justices."""
+        cfg = self.courts[court]
+        return self.justices(target) if cfg["legacy"] else self._select(cfg["selectors"])
+
+    @property
+    def autonomous(self) -> bool:
+        """Fully autonomous mode: some court lets agent votes lift absolute deny entries (acknowledged)."""
+        return any(c["binding"] == "any" and "lift_absolute" in c["powers"] for c in self.courts.values())
+
+    def route(self, target: str, tool: str, arguments: dict) -> str | None:
+        """The court of first instance for a call: the most specific jurisdiction match. A class:<name> entry beats
+        any glob; among globs, more literal characters win; ties go to the court listed first."""
+        cls = self.classify(target, tool, arguments)["name"]
+        best, score = None, -1
+        for cfg in self.courts.values():
+            if not cfg["first_instance"]:
+                continue
+            for j in cfg["jurisdiction"]:
+                if j.startswith("class:"):
+                    s = 100000 if j[6:] == cls else -1
+                else:
+                    s = len(re.sub(r"[*?\[\]]", "", j)) if fnmatch.fnmatchcase(f"{target}.{tool}", j) else -1
+                if s > score:
+                    best, score = cfg["name"], s
+        return best
+
+    def lift_cfg(self, court) -> dict | None:
+        """The settings of a court that may lift absolute deny entries, else None (also for a removed court)."""
+        cfg = self.courts.get(court)
+        return cfg if cfg and "lift_absolute" in cfg["powers"] else None
+
+    @property
+    def lifts_absolute(self) -> bool:
+        return any("lift_absolute" in c["powers"] for c in self.courts.values())
+
+    def next_court(self, court, absolute=False) -> str | None:
+        """Where an appeal from *court* goes: its appeals_to. For an absolute-deny case, the next court up the chain
+        that holds lift_absolute (courts without it are skipped: they could only refuse again)."""
+        cfg = self.courts.get(court)
+        cur = cfg["appeals_to"] if cfg else None
+        while cur:
+            if not absolute or self.lift_cfg(cur):
+                return cur
+            cur = self.courts[cur]["appeals_to"]
+        return None
+
+    def can_reach_lift(self, court) -> bool:
+        return bool(self.lift_cfg(court) or self.next_court(court, absolute=True))
+
+    def uncovered(self, policies) -> list[str]:
+        """Ask-list and appealable deny entries no court of first instance has jurisdiction over. Load-time check for
+        deploy.check_config and the gate's start-up: these would otherwise be no_bench (nothing granted) at run
+        time. Absolute entries need no court; a petition against one is refused if its court can't reach a lift."""
+        out = []
+        for seat in sorted(policies):
+            for r in policies[seat].tools:
+                if r.mode == "gate" or (r.mode == "deny" and r.appealable):
+                    if self.route(r.target, r.name, {}) is None:
+                        out.append(f"{seat}: {r.target}.{r.name} has no court with jurisdiction")
+        return out
 
     def tier_names(self) -> list[str]:
         return [t["name"] for t in getattr(self, "tiers", [])]

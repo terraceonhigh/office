@@ -127,15 +127,31 @@ CREATE TABLE IF NOT EXISTS precedents (
   overrule_reason TEXT
 );
 CREATE INDEX IF NOT EXISTS precedents_key ON precedents(actor, target, tool, status);
+CREATE TABLE IF NOT EXISTS lifts (
+  lift_id         TEXT PRIMARY KEY,
+  case_id         TEXT NOT NULL,
+  actor           TEXT NOT NULL,
+  request_hash    TEXT NOT NULL,
+  policy_version  TEXT NOT NULL,
+  body_json       TEXT NOT NULL,          -- canonical signed body: case, court, voters, quorum, not_before, expiry
+  sig             TEXT NOT NULL,          -- HMAC-SHA256(gate key, body_json)
+  created_at      REAL NOT NULL,
+  status          TEXT NOT NULL CHECK (status IN ('live','consumed','withdrawn')),
+  closed_at       REAL,
+  closed_by       TEXT
+);
+CREATE INDEX IF NOT EXISTS lifts_key ON lifts(actor, request_hash, policy_version, status);
 """
 
 # Columns added after the first deployment (21 Dec 2026); added in place to an existing file.
 MIGRATIONS = {"audit": (("warrant_id", "TEXT"), ("warrant_hash", "TEXT"), ("case_id", "TEXT"),
-                        ("precedent_id", "TEXT"))}
+                        ("precedent_id", "TEXT"), ("autonomous", "INTEGER")),
+              # the court graph (stage stays trial|appeal for old files' CHECK; court names the court)
+              "cases": (("court", "TEXT"), ("absolute", "INTEGER NOT NULL DEFAULT 0"), ("quorum", "INTEGER"))}
 
 AUDIT_COLUMNS = ("ts", "actor", "subject", "approver", "session_id", "target", "tool", "exposed_name",
                  "arguments_json", "request_hash", "policy_version", "verdict", "reason", "approval_id",
-                 "cap_amount", "warrant_id", "warrant_hash", "case_id", "precedent_id")
+                 "cap_amount", "warrant_id", "warrant_hash", "case_id", "precedent_id", "autonomous")
 
 
 class StoreUnavailable(RuntimeError):
@@ -254,7 +270,7 @@ class Store:
 
     # -- court (read views for the CLIs; writes go through gate.court inside Gate transactions) --------------- #
     def rows(self, table: str, where: str = "", params=(), order: str = "rowid") -> list[dict]:
-        if table not in ("warrants", "cases", "court_events", "precedents", "approvals", "audit"):
+        if table not in ("warrants", "cases", "court_events", "precedents", "approvals", "audit", "lifts"):
             raise ValueError(f"unknown table {table!r}")
         return self._read(f"SELECT * FROM {table}" + (f" WHERE {where}" if where else "") + f" ORDER BY {order}",
                           params)
