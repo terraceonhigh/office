@@ -797,6 +797,8 @@ def rule(conn, now, key, bench: Bench, policies, case_id, judge, verb, outcome=N
                                                "reason": reason, "stage": case["stage"], "court": forum,
                                                "request_hash": case["request_hash"],
                                                "cap_override": bool(cap_override), "human": who.human})
+    if single and absolute and allow_side:            # a lift, even by one judge, carries its vote record
+        return decide_panel(conn, now, key, bench, policies, case)
     if single:
         out = apply_ruling(conn, now, key, policies, case, verb, outcome, vary, who.id, binding=False)
         if refer:

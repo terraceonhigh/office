@@ -255,12 +255,14 @@ class Gate:
                 "UPDATE approvals SET status = 'void', reason = 'policy changed' WHERE actor = ? "
                 "AND status IN ('pending','approved') AND policy_version != ?", (actor, v_))
             # 7.1 caps: allowed audit rows for this actor, any session, inside the window, plus this call
-            lift_caps = False                  # a lift that names a cap override (allow_cap_override)
+            # an absolute entry: caps matter only once a usable lift exists (without one the call is refused anyway,
+            # and the refusal must say so, so that it can be petitioned); a lift naming a cap override skips them
+            skip_caps = False
             if absolute and caps:
                 lf, st = court.find_lift(conn, now, key, bench, actor, h, v_)
-                lift_caps = st == "ok" and lf["cap_override"]
+                skip_caps = st != "ok" or lf["cap_override"]
             for c in caps:
-                if lift_caps:
+                if skip_caps:
                     break
                 rows = conn.execute(
                     "SELECT target, tool, arguments_json FROM audit "
@@ -285,8 +287,6 @@ class Gate:
             elif verdict is None and bench is not None:
                 verdict, reason, approval_id, approver, new_pending, new_case = self._court_path(
                     conn, now, bench, key, policy, rule, req, actor, subject, h, v_, args, args_json, auth)
-                if auth.get("lift") and verdict == "allow" and lift_caps:
-                    auth["lift_caps"] = True
             elif verdict is None and rule.mode == "deny":     # appealable, but no bench: no court to petition
                 verdict, reason = "deny", "tool not allowed"
             elif verdict is None:  # gate mode
@@ -328,7 +328,6 @@ class Gate:
                 subject = auth.pop("grantor")              # on whose authority: the warrant's grantor
             auth.pop("grantor", None)
             lift = auth.pop("lift", None)
-            auth.pop("lift_caps", None)
             if bench is not None and verdict in ("allow", "deny") and auth.get("case_id"):
                 # decided without any human (fully autonomous mode, or agents_bind): marked on the audit row
                 auth["autonomous"] = int(bool(lift["autonomous"]) if lift is not None and verdict == "allow"
@@ -351,7 +350,7 @@ class Gate:
         if view is not None:
             self._notify(view)
         if case_view is not None:
-            self._notify({"kind": "case", **case_view, "notice": court.DATA_NOTICE})
+            self._notify(self._case_notice(case_view))
         return Decision(verdict, reason, h, v_, approval_id, audit_id, auth.get("case_id"),
                         lift["lift_id"] if lift is not None and verdict == "allow" else None)
 
@@ -705,8 +704,10 @@ class Gate:
 
     @staticmethod
     def _case_notice(case: dict) -> dict:
-        return {"kind": "case", **case, "court": court.court_of(case), "members": json.loads(case["bench_json"]),
-                "notice": court.DATA_NOTICE}
+        # "kind" says which body this is (the approval body has none); the case's own kind is "case_kind". (Before
+        # this fix the case row's kind, ask|petition|warrant, overwrote "case", contrary to SPEC 3.6.)
+        return {**case, "kind": "case", "case_kind": case["kind"], "court": court.court_of(case),
+                "members": json.loads(case["bench_json"]), "notice": court.DATA_NOTICE}
 
     def appeal(self, case_id, party, text="") -> dict:
         bench, _, now = self._court()

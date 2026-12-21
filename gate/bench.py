@@ -239,10 +239,16 @@ class Bench:
             members = self._select(sel)
             if not members:
                 raise BenchError(f"{where}.bench: selects no identity")
+            binding = t.get("binding", "human")
+            if binding not in BINDING:
+                raise BenchError(f"{where}.binding: one of {BINDING}")
+            if binding == "human" and not any(m.human for m in members):
+                raise BenchError(f"{where}: binding = \"human\" but its bench selects no human")
             ps = t.get("panel_size", 1)
             if ps != "all" and (not isinstance(ps, int) or isinstance(ps, bool) or ps < 1 or ps % 2 == 0):
                 raise BenchError(f"{where}.panel_size: 1, an odd number, or \"all\"")
-            size = len(members) if ps == "all" else ps
+            # a whole-body court counts the members whose votes can bind (agents on a human court only advise)
+            size = len([m for m in members if m.human or binding == "any"]) if ps == "all" else ps
             q = t.get("quorum", "majority")
             if q == "majority":
                 q = size // 2 + 1
@@ -251,11 +257,6 @@ class Bench:
             powers = t.get("powers", ["deny", "leave", "precedent"])
             if not isinstance(powers, list) or not set(powers) <= set(POWERS):
                 raise BenchError(f"{where}.powers: a list of {POWERS}")
-            binding = t.get("binding", "human")
-            if binding not in BINDING:
-                raise BenchError(f"{where}.binding: one of {BINDING}")
-            if binding == "human" and not any(m.human for m in members):
-                raise BenchError(f"{where}: binding = \"human\" but its bench selects no human")
             if "lift_absolute" in powers and binding == "any" and self.autonomy_ack != AUTONOMY_ACK:
                 raise BenchError(f"{where}: agent votes that lift absolute denies need autonomy_acknowledged = "
                                  f"{AUTONOMY_ACK!r} at the top of the bench file (fully autonomous mode)")
