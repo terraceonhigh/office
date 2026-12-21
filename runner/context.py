@@ -98,10 +98,12 @@ def _strict_json(raw: bytes):
     return json.loads(raw, object_pairs_hook=pairs, parse_constant=no_const)
 
 
-def ctx_dir_fd(seat_dir: Path | str, create: bool = False) -> int | None:
+def ctx_dir_fd(seat_dir: Path | str, create: bool = False, owner: tuple[int, int] | None = None) -> int | None:
     """An fd on <seat>/scratch/office-context, opened one component at a time with O_NOFOLLOW, so a symlink the
     seat planted anywhere on the way is refused rather than followed (and cannot be swapped in between a check and
-    the use). None if it is missing (and not created) or not a plain directory. The caller closes the fd."""
+    the use). None if it is missing (and not created) or not a plain directory. The caller closes the fd.
+    owner: (uid, gid) for folders this call creates, when the runner is not the seat's user (--harness-user), so the
+    seat can still write its own requests there."""
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | _NOFOLLOW
     try:
         fd = os.open(seat_dir, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0))
@@ -109,12 +111,16 @@ def ctx_dir_fd(seat_dir: Path | str, create: bool = False) -> int | None:
         return None
     for part in CTX_DIR.parts:
         try:
+            made = False
             if create:
                 try:
                     os.mkdir(part, 0o755, dir_fd=fd)
+                    made = True
                 except FileExistsError:
                     pass
             nfd = os.open(part, flags, dir_fd=fd)
+            if made and owner is not None:
+                os.fchown(nfd, *owner)
         except OSError:
             os.close(fd)
             return None
@@ -132,10 +138,10 @@ def ctx_dir(seat_dir: Path | str) -> Path | None:
     return Path(seat_dir) / CTX_DIR
 
 
-def write_json_in(seat_dir: Path | str, name: str, obj) -> None:
+def write_json_in(seat_dir: Path | str, name: str, obj, owner: tuple[int, int] | None = None) -> None:
     """Atomic write of <ctx dir>/<name>, all through the directory fd: a temp file created with O_EXCL|O_NOFOLLOW,
     then renamed over the name (a planted symlink is replaced, never written through). Raises OSError."""
-    fd = ctx_dir_fd(seat_dir, create=True)
+    fd = ctx_dir_fd(seat_dir, create=True, owner=owner)
     if fd is None:
         raise OSError(f"{Path(seat_dir) / CTX_DIR} is missing, not a directory, or reached through a symlink")
     data = json.dumps(obj, ensure_ascii=False, indent=1).encode("utf-8")
@@ -434,10 +440,10 @@ def find_transcript(config_dir: Path | str, session_id: str) -> Path | None:
     return max(hits)[1] if hits else None
 
 
-def write_session(seat_dir: Path | str, info: dict) -> None:
+def write_session(seat_dir: Path | str, info: dict, owner: tuple[int, int] | None = None) -> None:
     """Best effort: tells `office context list` which session is current. The runner never reads it back."""
     try:
-        write_json_in(seat_dir, SESSION_NAME, info)
+        write_json_in(seat_dir, SESSION_NAME, info, owner=owner)
     except OSError:
         pass
 

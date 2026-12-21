@@ -194,7 +194,7 @@ class Runner:
                  context_lines: int = 50, context_max_chars: int = 20000, ctx_max_ops: int = 5,
                  clock: Callable[[], float] = time.time, sleep: Callable[[float], None] = time.sleep,
                  announce: Callable[[str], None] | None = None, seat: str | None = None,
-                 state_dir: Path | str | None = None):
+                 state_dir: Path | str | None = None, harness_user: tuple[int, int] | None = None):
         for name, v, lo in (("liveness_s", liveness_s, None), ("attempt_max_s", attempt_max_s, None),
                             ("job_max_s", job_max_s, None), ("backoff_s", backoff_s, 0),
                             ("backoff_max_s", backoff_max_s, 0), ("retry_max", retry_max, 0)):
@@ -205,6 +205,14 @@ class Runner:
         # seat can write through office.bash; a runner-owned directory outside it is recommended (README).
         self.state_dir = Path(state_dir) if state_dir else self.seat_dir
         self.launcher = tuple(launcher)
+        # (uid, gid) the harness runs as when the runner is another user (deploy: root in the seat container with
+        # only SETUID/SETGID/KILL/DAC_OVERRIDE/FOWNER). The kernel switches ids before the PDEATHSIG preexec, so
+        # the death signal survives (prctl(2) clears it on a credential change, so the order matters).
+        if harness_user is not None:
+            uid, gid = harness_user
+            if not (isinstance(uid, int) and isinstance(gid, int) and uid > 0 and gid > 0):
+                raise ValueError(f"harness_user must be (uid, gid) other than root, got {harness_user!r}")
+        self.harness_user = harness_user
         self.env = dict(os.environ if env is None else env)
         self.liveness_s, self.retry_max = float(liveness_s), int(retry_max)
         self.backoff_s, self.backoff_max_s = float(backoff_s), float(backoff_max_s)
@@ -321,10 +329,12 @@ class Runner:
             return C.Signal(C.TIMEOUT, detail="job ran past --job-max-s before this launch; not started"), []
         with tempfile.TemporaryFile() as err:
             try:
+                ids = ({"user": self.harness_user[0], "group": self.harness_user[1], "extra_groups": []}
+                       if self.harness_user else {})
                 p = subprocess.Popen([*self.launcher, "run", prompt], env=self.engine_env(e, extra_env),
                                      cwd=self.seat_dir,
                                      stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=err,
-                                     start_new_session=True, preexec_fn=pdeathsig_preexec())
+                                     start_new_session=True, preexec_fn=pdeathsig_preexec(), **ids)
             except (OSError, ValueError, subprocess.SubprocessError) as x:   # ValueError: e.g. a NUL in argv
                 return C.Signal(C.CONFIG, detail=f"cannot start launcher: {x}"), []
             self._child = p
@@ -598,7 +608,7 @@ class Runner:
             info["context_window"] = e.context_window
         if e.harness == "claude":
             info["config_dir"] = str(X.claude_config_dir(self.env, self.seat_dir, e.auth))
-        X.write_session(self.seat_dir, info)
+        X.write_session(self.seat_dir, info, owner=self.harness_user)
 
     def _transcript(self, e: Engine, sid: str) -> list[dict]:
         path = X.find_transcript(X.claude_config_dir(self.env, self.seat_dir, e.auth), sid)
@@ -674,6 +684,54 @@ def office_announcer(tool: str, base_args: dict, text_arg: str) -> Callable[[str
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                          start_new_session=True)
     return send
+
+
+def parse_harness_user(text: str) -> tuple[int, int]:
+    """NAME, UID or UID:GID -> (uid, gid). Root (0) is refused: the point is a harness that is not the runner."""
+    import pwd
+    name, _, g = text.partition(":")
+    try:
+        if name.isdigit():
+            uid = int(name)
+            gid = int(g) if g else (pwd.getpwuid(uid).pw_gid if _has_uid(uid) else uid)
+        else:
+            if g:
+                raise ValueError("NAME:GID is not supported; use UID:GID")
+            pw = pwd.getpwnam(name)
+            uid, gid = pw.pw_uid, pw.pw_gid
+    except (KeyError, ValueError) as x:
+        raise ValueError(f"--harness-user {text!r}: {x}") from None
+    if uid == 0 or gid == 0:
+        raise ValueError(f"--harness-user {text!r}: the harness must not run as root")
+    return uid, gid
+
+
+def _has_uid(uid: int) -> bool:
+    import pwd
+    try:
+        pwd.getpwuid(uid)
+        return True
+    except KeyError:
+        return False
+
+
+def check_state_dir_owned(state_dir: Path, harness_user: tuple[int, int]) -> str | None:
+    """With a separate harness user, the state dir must exist (created 0700 if missing) and be neither owned by nor
+    writable for that user; otherwise --state-dir protects nothing. Returns a problem, or None."""
+    uid, gid = harness_user
+    try:
+        state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        st = os.stat(state_dir, follow_symlinks=False)
+    except OSError as x:
+        return f"--state-dir {state_dir}: {x.strerror or x}"
+    import stat as S
+    if not S.S_ISDIR(st.st_mode):
+        return f"--state-dir {state_dir} is not a directory (or is a symlink)"
+    if st.st_uid == uid or st.st_mode & 0o002 or (st.st_mode & 0o020 and st.st_gid == gid):
+        return f"--state-dir {state_dir} is writable by the harness user {uid}; it must be runner-owned (0700)"
+    if os.geteuid() == uid:
+        return f"the runner itself runs as the harness user {uid}; run it as another user"
+    return None
 
 
 def _inside(path: Path, root: Path) -> bool:
@@ -758,7 +816,21 @@ def _main(argv: list[str] | None) -> int:
     ap.add_argument("--announce-tool", default=os.environ.get("OFFICE_ANNOUNCE_TOOL", ""))
     ap.add_argument("--announce-args", default=os.environ.get("OFFICE_ANNOUNCE_ARGS", "{}"))
     ap.add_argument("--announce-text-arg", default="text")
+    ap.add_argument("--harness-user", default=os.environ.get("OFFICE_HARNESS_USER") or None,
+                    help="NAME, UID or UID:GID to run the harness as (the runner runs as another user; needs "
+                         "--state-dir outside the seat folder)")
     a = ap.parse_args(argv)
+    harness_user = None
+    if a.harness_user:
+        try:
+            harness_user = parse_harness_user(a.harness_user)
+        except ValueError as x:
+            print(f"office-runner: {x}", file=sys.stderr)
+            return EXIT_USAGE
+        if not a.state_dir or os.path.realpath(a.state_dir) == os.path.realpath(a.seat_dir):
+            print("office-runner: --harness-user needs --state-dir outside the seat folder (else the seat can still "
+                  "write the runner's state)", file=sys.stderr)
+            return EXIT_USAGE
     try:
         engines = load(a.config)
         if _inside(Path(a.config), Path(a.seat_dir)):
@@ -773,6 +845,11 @@ def _main(argv: list[str] | None) -> int:
     if a.cmd == "check":
         print(json.dumps({"status": "ok", "engines": [e.key for e in engines.engines]}))
         return EXIT_OK
+    if harness_user is not None:
+        problem = check_state_dir_owned(Path(a.state_dir), harness_user)
+        if problem:
+            print(json.dumps({"status": "config", "exit_code": EXIT_CONFIG, "detail": problem}))
+            return EXIT_CONFIG
     if not a.prompt:
         ap.print_usage(sys.stderr)
         return EXIT_USAGE
@@ -800,6 +877,7 @@ def _main(argv: list[str] | None) -> int:
                quota_used_pct=a.quota_used_pct, quota_cooldown_s=a.quota_cooldown_s,
                auth_cooldown_s=a.auth_cooldown_s, context_lines=a.context_lines, ctx_max_ops=a.ctx_max_ops,
                attempt_max_s=a.attempt_max_s, job_max_s=a.job_max_s, state_dir=a.state_dir,
+               harness_user=harness_user,
                announce=office_announcer(a.announce_tool, base, a.announce_text_arg))
     # SIGTERM/SIGINT/SIGHUP: kill the harness group, unwind, exit EXIT_STOPPED. Only the main thread may install
     # handlers; the previous ones are restored so an in-process caller (tests) is left as it was.

@@ -963,3 +963,90 @@ def test_explicit_state_dir_inside_the_seat_is_refused(rig, capsys):
     for sd, want in ((rig.seat / "rs", EXIT_CONFIG), (rig.seat, EXIT_OK)):
         assert main(["check", "--config", str(_cfg(rig)), "--seat-dir", str(rig.seat),
                      "--state-dir", str(sd)]) == want
+
+
+# --- --harness-user: the runner is another user than the harness, so --state-dir protects -------------------------
+
+import pwd as _pwd  # noqa: E402
+import shutil as _shutil  # noqa: E402
+import tempfile as _tempfile  # noqa: E402
+
+from runner import context as _X  # noqa: E402
+from runner.run import Runner as _Runner, check_state_dir_owned, main as _runner_main, parse_harness_user  # noqa: E402
+
+RECORDER = r"""#!/usr/bin/env python3
+import ctypes, json, os, signal, sys
+buf = ctypes.c_int(0)
+ctypes.CDLL(None, use_errno=True).prctl(2, ctypes.byref(buf), 0, 0, 0)     # PR_GET_PDEATHSIG
+with open(os.path.join(os.environ["REC_DIR"], "rec.json"), "w") as f:
+    json.dump({"uid": os.getuid(), "euid": os.geteuid(), "gid": os.getgid(), "groups": os.getgroups(),
+               "pdeathsig": buf.value, "cwd": os.getcwd()}, f)
+"""
+
+
+def _nobody():
+    try:
+        pw = _pwd.getpwnam("nobody")
+    except KeyError:
+        return None
+    return (pw.pw_uid, pw.pw_gid) if pw.pw_uid != 0 and pw.pw_gid != 0 else None
+
+
+@pytest.mark.skipif(not (hasattr(os, "geteuid") and os.geteuid() == 0 and _nobody()),
+                    reason="needs root (to switch uid) and a 'nobody' user")
+def test_harness_runs_as_harness_user_and_keeps_pdeathsig():
+    uid, gid = _nobody()
+    d = Path(_tempfile.mkdtemp(prefix="office-hu-", dir="/tmp"))        # traversable by nobody, unlike tmp_path
+    try:
+        d.chmod(0o755)
+        seat, rec = d / "seat", d / "rec"
+        seat.mkdir()
+        rec.mkdir(mode=0o777)
+        rec.chmod(0o777)
+        launcher = d / "launch"
+        launcher.write_text(RECORDER)
+        launcher.chmod(0o755)
+        r = _Runner(engines("opencode/m"), seat, launcher=[str(launcher)], state_dir=d / "state",
+                    env={"PATH": "/usr/bin:/bin", "REC_DIR": str(rec)}, harness_user=(uid, gid), liveness_s=20,
+                    announce=lambda line: None)
+        res = r.run("do the task now")
+        assert res.exit_code == EXIT_OK, res
+        got = json.loads((rec / "rec.json").read_text())
+        assert (got["uid"], got["euid"], got["gid"], got["groups"]) == (uid, uid, gid, [])
+        assert got["pdeathsig"] == 9                     # set after the id switch, so it survived (prctl(2))
+        assert got["cwd"] == str(seat)
+        # the runner's state stays runner-owned
+        assert (d / "state").stat().st_uid == 0 and (d / "state").stat().st_mode & 0o777 == 0o700
+        # a context folder the runner creates belongs to the harness user, so the seat can write its requests
+        _X.write_session(seat, {"harness": "claude"}, owner=(uid, gid))
+        assert (seat / "scratch").stat().st_uid == uid and (seat / _X.CTX_DIR).stat().st_uid == uid
+    finally:
+        _shutil.rmtree(d, ignore_errors=True)
+
+
+def test_harness_user_parsing_and_refusals(tmp_path, monkeypatch):
+    assert parse_harness_user("1000:1001") == (1000, 1001)
+    for bad in ("0", "0:0", "1000:0", "root", "no-such-user-here", "nobody:5"):
+        with pytest.raises(ValueError):
+            parse_harness_user(bad)
+    cfg = tmp_path / "engines.toml"
+    cfg.write_text('[[engines]]\nharness = "opencode"\nmodel = "m"\nauth = "none"\n')
+    seat = tmp_path / "seat"
+    seat.mkdir()
+    monkeypatch.delenv("OFFICE_HARNESS_USER", raising=False)
+    base = ["run", "--config", str(cfg), "--seat-dir", str(seat), "--harness-user", "1000:1000"]
+    assert _runner_main([*base, "do the task now"]) == EXIT_USAGE                     # no --state-dir
+    assert _runner_main([*base, "--state-dir", str(seat), "do the task now"]) == EXIT_USAGE
+    # a state dir the harness user could write is refused before anything launches
+    st = tmp_path / "state"
+    st.mkdir(mode=0o777)
+    st.chmod(0o777)
+    assert check_state_dir_owned(st, (1000, 1000)) is not None
+    st.chmod(0o700)
+    if os.geteuid() != 0:          # owned by us, and we would be the harness user too
+        assert check_state_dir_owned(st, (os.geteuid(), os.getegid())) is not None
+    else:
+        assert check_state_dir_owned(st, (1000, 1000)) is None
+        os.chown(st, 1000, 1000)
+        assert "writable by the harness user" in check_state_dir_owned(st, (1000, 1000))
+        assert _runner_main([*base, "--state-dir", str(st), "do the task now"]) == EXIT_CONFIG
