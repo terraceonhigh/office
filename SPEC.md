@@ -634,6 +634,59 @@ warrant_id, warrant_hash, shape: {keys, pinned, varied}, outcome, binding, case_
   configured.
 - A ruling whose seat policy changed since the call voids the case.
 
+**Court graph** (`[[courts]]`; `Bench.courts`, `route`, `next_court`):
+- Without `[[courts]]` the bench synthesises `trial` (jurisdiction `*`, one judge drawn as above, powers deny, leave,
+  precedent; appeals to `appellate` if `panel_size > 0`) and `appellate` (the panel above, full-panel tally, plus
+  `overturn_deny`). With it, `court.panel_size` must be 0, and tiers and classes keep only their classification role
+  (`class:<name>` jurisdictions); `principal_fallback` applies to the synthesised trial court only.
+- A court: `name`, `jurisdiction` (globs on `target.tool`, or `class:<name>`), `bench` (identity ids or tags),
+  `panel_size` (1, odd N, or `"all"`), `quorum` (`"majority"` of the panel, or of the binding members for `"all"`;
+  or an integer), `powers` (deny is always available; `leave`, `precedent`, `overturn_deny`, `lift_absolute`),
+  `binding` (`human`: agents only advise; `any`), `appeals_to`, `first_instance`, `ttl_s`, `on_timeout`, `clerks`,
+  `cooling_off_s`, `allow_cap_override`, `absolute_precedent`.
+- Routing: among courts of first instance (not named by any `appeals_to`, or `first_instance = true`), the most
+  specific match: `class:` beats globs, more literal characters beat fewer, then file order. No match: `no_bench`.
+- Draw: never the requester, its lineage, `[conflicts]`; a drawn panel also excludes subject, sponsor and the bench
+  below; `"all"` seats every remaining member. Too few binding members for the panel (or for the quorum): `no_bench`.
+- Tally: a single judge rules at once (the synthesised trial court as before); a configured panel decides as soon as
+  ayes reach the quorum or can no longer reach it; the synthesised appellate court waits for the full panel. An open
+  case's quorum is the larger of the one it was filed with and the current one.
+- `office-gate approve/reject` decides a held request only for a single-judge court (or a principal).
+- `refer` (single judge only): refuse here and file the seat's appeal to the next court that can hear it.
+- Members may `withdraw` an aye (host CLI, humans) until what it granted is used; a decided case whose ayes fall short
+  reopens and its lift, leave and precedent end; otherwise it is re-decided with the remaining votes.
+- SLA on a configured court: `pending`, `deny`, or `escalate` (a new case at `appeals_to`, appellant `sla`).
+- Removed court: its open cases become `no_bench` (`court_removed`), nothing granted, not reopened by re-adding it.
+- Validation (load): unique names, `appeals_to` exists, acyclic, quorum reachable, `binding = "human"` selects a
+  human, `on_timeout = "escalate"` needs `appeals_to`, `lift_absolute` on a court no appeal reaches needs
+  `first_instance = true`, `binding = "any"` with `lift_absolute` needs `autonomy_acknowledged` (exact string
+  `"no human review; I accept the consequences"`). Coverage (`Bench.uncovered`): every ask-list and appealable deny
+  entry has a court; `deploy.check_config` with a bench and the gate's start-up refuse otherwise.
+
+**Lifting an absolute deny entry** (`lifts` table; invariant 20). Only when some court holds `lift_absolute`; else
+absolute entries are refused before the bench is read, exactly as before (`tool not allowed`).
+- Decide: an absolute entry reaches the gate's court path only with such a bench. Argument checks apply. Caps apply
+  once a usable lift exists (unless it names a cap override); without one the refusal is `deny entry (absolute): ...`,
+  which `office petition` accepts (once per `(h, v)`, if the call's court can reach a lifting court). Order: a live
+  lift for `(h, v)` (consumed, `rowcount == 1`; in its cooling-off: pending); a deny precedent; an allow precedent
+  from a lifting court with `absolute_precedent` (after its cooling-off); an open higher case: pending; a court's
+  refusal: deny; else deny. Warrants and approvals never apply.
+- Votes: an allow-side vote on an absolute case needs the court's `lift_absolute` and the case's exact
+  `request_hash`; agent votes bind only on a `binding = "any"` court (acknowledged). `sovereign` may only refuse.
+- Lift body `{lift_id, case_id, court, actor, subject, target, tool, request_hash, policy_version, ayes, nays,
+  quorum, eligible, cap_override, autonomous, not_before, expires_at, precedent_id, created_at, created_by}`,
+  HMAC-signed; `cap_override` only if the court allows it and a quorum of ayes named it; `not_before` = decision +
+  `cooling_off_s`; `expires_at` = `not_before` + the seat's `approval_ttl_s`. Used only while the body verifies, the
+  court still holds the power, and the policy version matches.
+- Audit of the lifted call: subject `<court>:<case>`, approver the ayes, reason with the quorum; `Decision.lift_id`.
+  The adapter's Pass then carries guardrail metadata `office_lift = <lift_id>`, which the call-only gateway rule
+  `... && mcpGuardrails.office_lift != ""` (rendered by `cel_rules(policies, bench)`) requires; `tools/list` has no
+  guardrail metadata, so the tool stays hidden.
+- Webhook bodies: `{"kind": "case", "case_kind", "court", "members", ...}` for every new case (before this change
+  the row's own `kind` overwrote `"case"`), `{"kind": "lift", ...the body}` for every lift.
+- Audit column `autonomous`: 1 on a court-path allow or deny whose deciding case had no human vote and no sovereign
+  act (or whose lift says so).
+
 **The seat's channel:** gateway target `office` (stub upstream `gate/office_target.py`, served by the gate on
 `OFFICE_TARGET_LISTEN`, loopback). `Gate.selfservice(actor, tool, args)` answers `warrants`, `cases`, `petition`,
 `appeal`, `docket`, `rule`. The actor is the gateway's `jwt.sub`, unknown arguments are refused, and agent judges and
@@ -703,7 +756,9 @@ candidate policy entries: ask to allow, appealable deny to ask).
     - the gate processor's `host` is a loopback `ip:port` (default `127.0.0.1:9070`), with no `service`/`backend`;
     - the three management addresses are loopback, `unix:` or `off`; top-level `gateways` carry only `port` and
       `bindAddress`, and `mcp.gateways` names one of them.
-  - CLI: `python -m deploy.check_config CONFIG.json POLICY_DIR`, exit 1 on problems. This is v1's `office policy check`.
+  - CLI: `python -m deploy.check_config CONFIG.json POLICY_DIR [BENCH.toml]`, exit 1 on problems. This is v1's
+    `office policy check`. With a bench: the rules include the lift rules (3.7) and the courts must cover the
+    policies; fully autonomous mode prints a warning.
 - Freezing a seat: remove its key from the gateway's JWKS file and reload the gateway; then remove its JWT (`podman secret rm office-seat-<seat>-jwt` and the host file). Podman keeps its own copy of a secret, so deleting the host file alone does nothing. One documented line in the README; there is no command.
 
 ## 5. Seat env file (`/etc/office/seats/<seat>.env`; example in `deploy/seat.env.example`)
@@ -805,7 +860,7 @@ codex exec -m $OFFICE_MODEL -s read-only
 13. **Warrants are signed and narrow** (3.7). A warrant is issued only by a known principal and never to itself. It
     covers only ask-list tools, so it can't reach allow or deny entries, and caps still apply. A tampered body, hash,
     signature or grantee never matches. Expiry and revocation take effect at once, and a policy change voids it.
-14. **Courts never widen past the policy.** Absolute deny entries and unlisted tools are never heard. Only a panel or
+14. **Courts never widen past the policy.** Absolute deny entries (unless invariant 20) and unlisted tools are never heard. Only a panel or
     the sovereign can set a precedent that lifts an appealable deny. Leave is one-time and bound to the exact hash.
     Precedent binds to seat, subject, tool, policy version and an exact argument shape.
 15. **Forbid wins; no re-roll.** A standing refusal beats warrants and equal allow precedents. A refused request stays
@@ -823,6 +878,13 @@ codex exec -m $OFFICE_MODEL -s read-only
     - the JWT-scoped gateway.
 
     Secrets for tool servers never enter a seat.
+
+20. **Absolute denies yield only to a properly permissioned majority** (3.7). Unless a court holds
+    `lift_absolute`, absolute deny entries behave as before. With one, only the binding votes of that court, reaching
+    its quorum, each naming the exact request hash, lift one exact request, once, via an HMAC-signed lift that
+    expires and dies with a policy change or the court's power; no single identity can (sovereign, approve, a trial
+    judge), agent votes bind only under the explicit autonomy acknowledgement, caps hold unless the quorum names an
+    override the court allows, and the gateway routes only the marked call while the tool stays hidden.
 
 ## 8. Tests and per-component commands
 
@@ -1030,5 +1092,17 @@ authenticate the seat.
   lazily, when a call or a court command next touches the docket (no timer).
 - courts: the quadlet change (`OFFICE_TARGET_LISTEN` on 127.0.0.1:9071, the `office` target in the example gateway
   config) is checked by the live smoke on loopback but has not been booted in the pod [A].
+- court graph: a removed court's open cases stay `no_bench` even if the court is re-added (fail-closed; a principal can
+  still refuse, or the seat calls again after a policy edit).
+- lifts: the gateway's lift rule needs the bench at render time; with lift power added to a bench, re-render the
+  rules (`deploy.check_config ... BENCH`) and reload the gateway, or the lifted call is refused at the gateway after
+  the gate has consumed the lift (fail-closed, but the lift is spent).
+- lifts: a call refused by a cap before any lift exists is reported as the absolute refusal (so it can be petitioned);
+  once a lift exists the cap applies.
+- lifts: `mcpGuardrails.<key>` as the CEL name of guardrail metadata is read from agentgateway's source at v1.8.1 and
+  checked live (`tests/test_live_lift.py`); the vendored proto's comment says `extMcp.<key>`, which is not what 1.8.1
+  exposes. Re-check on upgrade.
+- fully autonomous mode: agents cannot `withdraw` (host CLI, humans only); agent judges in that mode act only by
+  their votes.
 - courts: a Pass is final once returned; a revocation that lands between the gate's Pass and the upstream run does
   not stop that one call (the same as approvals).

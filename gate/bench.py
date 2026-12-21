@@ -25,6 +25,16 @@ courts and warrants as unavailable: no warrant matches, no case is opened, gated
     tags = ["role:principal", "justice:*"]
     lineage = "principal"             # optional, default = id; a claim by the operator, not verified [A]
 
+    [[courts]]                        # optional: the court graph (SPEC 3.7); without it, the core court above
+    name = "supreme"
+    jurisdiction = ["*"]              # target.tool globs and/or class:<name>; the most specific first instance wins
+    bench = ["principal", "cfo"]      # identity ids and/or tags
+    panel_size = "all"                # 1 | odd N | "all"
+    quorum = "majority"               # or an integer
+    powers = ["deny", "leave", "precedent", "overturn_deny", "lift_absolute"]
+    binding = "human"                 # human | any ("any" with lift_absolute needs autonomy_acknowledged)
+    appeals_to = "..."                # absent = final
+
 Tags: `role:principal` and `role:sysadmin` may issue and revoke warrants, overrule precedent and appeal for the
 office side; `justice:<target glob>` makes the identity eligible to judge calls to matching targets.
 """

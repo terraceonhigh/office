@@ -124,7 +124,7 @@ What this adds over plain allow / ask / deny, honestly:
 - **Precedent reduces approval fatigue.** A yes or no can be ruled once for a call's shape, and identical-shape calls
   are then decided without asking again. Warrants do the same for a whole scope, given up front.
 - **Petitions give denies a narrow exception path.** A deny entry marked appealable can be petitioned, with a reason,
-  for one exact call. Absolute denies stay absolute.
+  for one exact call. Absolute denies stay absolute, unless the bench gives some court the power to lift them (below).
 - **Routing sends asks to the right owner.** A held call goes to the justice for its domain (finance for spend, the
   channel owner for comms) rather than to one approver queue.
 
@@ -145,7 +145,8 @@ Without them the gate behaves exactly as above.
 A seat's policy is three lists. **allow** runs. **ask** (`mode = "ask"`, the same as `"gate"`) goes to a trial court.
 **deny** is refused. A deny entry can be marked `appealable = true`, and the seat may then petition the court with a
 reason. Without that mark the entry is **absolute**: no court hears it, and only the sovereign lifts it, by editing
-the policy. Unlisted tools are absolute too.
+the policy, unless the bench gives a court `lift_absolute` (see "Lifting an absolute deny"). Unlisted tools are
+absolute too and are never heard: lifting needs a deny entry in the policy.
 
 **Who is who.** These are the roles in a large organisation, written into `deploy/bench.example.toml`:
 - Leadership, risk and legal write the policy and the delegation-of-authority table.
@@ -210,13 +211,83 @@ A policy edit voids it, so re-issue it after every edit to that seat's policy.
 - **Codification** (opt-in, `reports`). `office-gate precedent export` turns repeated grants into suggested policy entries for leadership
   to review. Nothing edits policy.
 
+**The court graph.** By default the bench synthesises the core court above (`trial`, plus `appellate` when
+`panel_size > 0`). To shape the courts to the organisation, list them instead; the structure grows by editing the
+bench file, which is re-read on every use:
+
+```toml
+[[courts]]
+name = "ops-trial"                   # unique
+jurisdiction = ["infra.*", "host.*"] # target.tool globs and/or class:<name>; the most specific match wins
+bench = ["justice:infra"]            # identity ids and/or tags
+panel_size = 1                       # 1 = one judge; odd N = a random panel of N; "all" = the whole bench
+quorum = "majority"                  # or an integer (a quorum below a majority lets a minority decide)
+powers = ["deny", "leave", "precedent"]   # + "overturn_deny" (allow precedent over an appealable deny),
+                                          #   "lift_absolute" (see below)
+binding = "human"                    # human | any (agents' votes bind too)
+appeals_to = "ops-appeals"           # absent = final
+# optional: first_instance, ttl_s, on_timeout = pending|deny|escalate (escalate goes to appeals_to; never allow),
+#           clerks, and the lift settings cooling_off_s, allow_cap_override, absolute_precedent
+```
+
+- A call goes to the court of first instance (a court no `appeals_to` names, or `first_instance = true`) with the most
+  specific jurisdiction: a `class:` match first, then the glob with the most literal characters, then file order.
+  Several courts can share a level (circuits by domain).
+- Appeals follow `appeals_to`, one per party per court. Refusals can be appealed by the seat, grants by a principal.
+- Load-time checks refuse: duplicate names, an `appeals_to` that is not a court, a cycle, a quorum the panel can't
+  reach, `binding = "human"` with no human selected, `lift_absolute` on a court no appeal reaches unless
+  `first_instance = true`, agent votes that can lift (`binding = "any"` with `lift_absolute`) without the autonomy
+  acknowledgement. `python -m deploy.check_config CONFIG POLICY_DIR BENCH` and the gate's start-up also refuse a bench
+  that leaves an ask-list or appealable deny entry without a court.
+- Removing a court with open cases fails closed: those cases become `no_bench` (event `court_removed`), nothing is
+  granted, the request stays as it was; `office-gate adjudicate list --status no_bench` shows them. Re-adding the
+  court does not reopen them.
+- Segregation of duties per court: never the requester, its lineage or `[conflicts]`; a drawn panel also excludes the
+  call's subject, the seat's sponsor and the bench below. A whole-body court (`panel_size = "all"`) seats every
+  remaining member, so a one-person office still has its judge.
+- Examples: `deploy/profiles/three-courts.example.toml` (trial and a spend circuit, appellate panel, supreme court of
+  three), `deploy/profiles/sole-sovereign.example.toml` (one principal), `deploy/profiles/autonomous.example.toml`.
+
+**Lifting an absolute deny** (SPEC invariant 20). "A majority, properly permissioned, should still be able to take
+destructive actions." With a court holding `lift_absolute`:
+- The seat calls the tool and gets `deny entry (absolute)` with a `call_id`; it petitions with a reason, as for an
+  appealable entry. A court without the power can only refuse or `refer` it up (one judge), or the seat appeals;
+  appeals skip courts without the power.
+- Only binding votes count, and on a human court they are humans'; agents may file advisory opinions. Each vote to
+  lift names the case's exact request hash (`--hash`, shown by `adjudicate show`), and every vote records the hash.
+- When the ayes reach the quorum, the gate writes a signed **lift** for that one request (seat, subject, tool,
+  arguments, policy version), usable once, from `cooling_off_s` after the quorum until the seat's `approval_ttl_s`
+  later. A member can `withdraw` an aye before the lift is used; if the ayes fall short, the lift is withdrawn and
+  the case reopens.
+- No single identity can lift: not the sovereign (`adjudicate sovereign` may only refuse here), not `office-gate
+  approve`, not a trial judge. Removing the power from the bench ends unused lifts; a policy change voids them.
+- Caps still apply, unless the court has `allow_cap_override` and a quorum of the ayes named `--cap-override`. A
+  precedent over an absolute entry needs `absolute_precedent = true` on the court.
+- The audit row of the lifted call has actor = the seat, subject = `<court>:<case>`, approver = the ayes, and the
+  quorum in its reason; every vote, the tally and the lift are `court_events`; the webhook gets `{"kind": "case",
+  "court", "members", ...}` for each case (with `case_kind`) and `{"kind": "lift", ...}` for each lift.
+- The gateway: the tool stays hidden. `deploy.check_config` with the bench adds one rule per (seat, target) for
+  absolute entries that also requires `mcpGuardrails.office_lift`, guardrail metadata the gate sets only on a lifted
+  call's Pass. `tools/list` runs no guardrail, so the rule is false there, and any other call to the tool is refused
+  by the gate first (checked live on agentgateway 1.8.1: hidden from the list, the lifted call runs once, and without
+  the mark the gateway refuses it).
+
+**Fully autonomous mode (not recommended).** For sandboxes and demonstrations only. The office can be configured so
+no human is needed anywhere: agent seats as justices at every court with binding votes (`binding = "any"`), an agent
+supreme court that can lift absolute denies, timeouts that deny or escalate to agent courts. It must be chosen in so
+many words: a bench where agent votes can lift absolute denies does not load without
+`autonomy_acknowledged = "no human review; I accept the consequences"` at its top. The gate then logs a loud
+warning at start-up (so does `check_config`), and every audit row decided without a human carries
+`autonomous = 1`. Nothing in the defaults changes. Example: `deploy/profiles/autonomous.example.toml` with
+`autonomous-worker.example.toml`; `tests/test_live_lift.py` runs it end to end, sandboxed, through agentgateway.
+
 **The seat's side.** The gateway target `office` is reserved. The gate answers it itself and never forwards it (a stub
 it serves on `OFFICE_TARGET_LISTEN` makes the name routable):
 - `office warrants`, `office cases`;
 - `office petition CALL_ID --text REASON` (the `call_id` comes in the refusal's data);
-- `office appeal CASE_ID --text REASON`;
-- `office docket` and `office rule CASE_ID deny|leave|precedent ... --reason` (agent judges and clerks, authenticated by
-  their own JWT).
+- `office appeal CASE_ID --text REASON` (to the next court up);
+- `office docket` and `office rule CASE_ID deny|leave|precedent|refer ... [--hash H] --reason` (agent judges and
+  clerks, authenticated by their own JWT).
 
 Judges see the call, the seat's reason, the policy entry, the warrant and the precedents. Everything the seat wrote is
 labelled as data. Every vote, opinion, filing and ruling is an append-only `court_events` row, also emitted as a JSON
@@ -224,7 +295,8 @@ line.
 
 **The registry's side.** All commands take `--bench FILE --key FILE`:
 - `office-gate warrant issue|list|show|revoke`;
-- `office-gate adjudicate list|show|rule|appeal|sovereign`;
+- `office-gate adjudicate list|show|rule|withdraw|lifts|appeal|sovereign` (`rule` is also a panel member's vote;
+  `--hash` and `--cap-override` for lifts);
 - `office-gate precedent list|overrule|export`;
 - `office-gate courts stats`.
 

@@ -50,6 +50,12 @@ max_open_per_seat = 20
 #
 # Identities then carry `tier = "lead"` and so on.
 
+# ---- the court graph: OFF by default -----------------------------------------------------------------------------
+# To shape the courts to the organisation (circuits by domain, more levels, a supreme court that may lift absolute
+# deny entries by quorum), replace the synthesised core court with [[courts]]; see README "The court graph" and
+# deploy/profiles/three-courts.example.toml (three-member supreme court), sole-sovereign.example.toml (one principal)
+# and autonomous.example.toml (no human anywhere; not recommended).
+
 # Segregation of duties (always on): besides the requester, its lineage, the call's subject and the seat's sponsor,
 # these identities never sit on that seat's cases.
 [conflicts]
