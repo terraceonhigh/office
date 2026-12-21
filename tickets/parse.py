@@ -3,7 +3,8 @@
     /hook/jira     Jira system webhook (jira:issue_updated with a labels changelog) or an Automation custom body
     /hook/github   GitHub Issues "labeled" event
     /hook/linear   Linear Issue webhook (thin) [A]
-    /hook/generic  {"key", "summary", "labels", "added_labels"?, "actor": {"id", "groups"?}, "reporter"?}
+    /hook/generic  {"key", "summary", "labels", "added_labels"?, "removed_labels"?, "actor": {"id", "groups"?},
+                    "reporter"?}
 
 Anything not in the expected shape raises BadPayload (HTTP 400, nothing runs). An event that adds no label still
 yields an Event with added=() so the dispatcher can prune its label provenance; None means "not for us". `added` is the labels THIS event added, when the payload says so (a changelog
@@ -38,12 +39,13 @@ class Event:
     source: str
     key: str
     summary: str
-    labels: tuple             # the ticket's current labels (raw strings; validated later)
+    labels: tuple | None      # the ticket's current labels (raw strings; validated later); None: not in payload
     added: tuple | None       # labels this event added, or None if the payload doesn't say
     actor: str | None         # who added them (account id / login), validated or None
     groups: tuple | None      # the actor's groups, only if the payload carries them
     reporter: str | None
     delivery: str | None = None
+    removed: tuple = ()       # labels this event removed, when the payload says so
 
 
 def strict_json(raw: bytes):
@@ -73,6 +75,11 @@ def _s(v, what: str, rx: re.Pattern | None = None, max_len: int = 4096) -> str:
     if not isinstance(v, str) or len(v) > max_len or (rx is not None and not rx.match(v)):
         raise BadPayload(f"{what} is missing or malformed")
     return v
+
+
+def _labels_or_none(v, what: str) -> tuple | None:
+    """A missing field is "unknown", never "no labels": an absent list must not prune provenance."""
+    return None if v is None else _labels(v, what)
 
 
 def _labels(v, what: str) -> tuple:
@@ -121,12 +128,13 @@ def _jira(d: dict) -> Event | None:
     issue = _obj(d.get("issue"), "issue")
     fields = _obj(issue.get("fields"), "issue.fields")
     key = _s(issue.get("key"), "issue.key", JIRA_KEY)
-    labels = _labels(fields.get("labels", []), "issue.fields.labels")
+    labels = _labels_or_none(fields.get("labels"), "issue.fields.labels")
     actor_obj = d.get("user") or d.get("actor") or d.get("initiator") or {}
     actor_obj = _obj(actor_obj, "user")
     reporter = fields.get("reporter")
     reporter = _principal(reporter.get("accountId")) if isinstance(reporter, dict) else None
     added: tuple | None = None
+    removed: list = []
     if "changelog" in d:                               # system webhook: the labels item's from/to diff [A]
         items = _obj(d["changelog"], "changelog").get("items", [])
         if not isinstance(items, list):
@@ -137,14 +145,18 @@ def _jira(d: dict) -> Event | None:
                 before, after = it.get("fromString") or "", it.get("toString") or ""
                 if not isinstance(before, str) or not isinstance(after, str) or len(after) > 64 << 10:
                     raise BadPayload("changelog fromString/toString must be strings")
-                old = set(before.split())
+                old, new = set(before.split()), set(after.split())
                 diff += [x for x in after.split() if x not in old]
+                removed += [x for x in before.split() if x not in new]
         added = tuple(dict.fromkeys(diff))             # () for an update that did not add labels: it still
                                                        # tells the dispatcher which labels are on the ticket now
     elif "added_labels" in d:                          # Automation custom body, e.g. from {{fieldChange}} [A]
         added = _labels(d["added_labels"], "added_labels")
+    if "removed_labels" in d:
+        removed = list(_labels(d["removed_labels"], "removed_labels"))
     return Event("jira", key, _summary(fields.get("summary", "")), labels, added,
-                 _principal(actor_obj.get("accountId")), _groups(actor_obj.get("groups")), reporter)
+                 _principal(actor_obj.get("accountId")), _groups(actor_obj.get("groups")), reporter,
+                 removed=tuple(dict.fromkeys(removed)))
 
 
 def _github(d: dict) -> Event | None:
@@ -155,15 +167,19 @@ def _github(d: dict) -> Event | None:
     n = issue.get("number")
     if isinstance(n, bool) or not isinstance(n, int) or not 0 < n < 10 ** 10:
         raise BadPayload("issue.number")
+    removed: tuple = ()
     if d["action"] == "labeled":
         added = (_s(_obj(d.get("label"), "label").get("name"), "label.name", max_len=MAX_LABEL_LEN),)
+    elif d["action"] == "unlabeled":
+        added = ()
+        removed = (_s(_obj(d.get("label"), "label").get("name"), "label.name", max_len=MAX_LABEL_LEN),)
     else:                                              # unlabeled, edited, ...: no additions, but the current
         added = ()                                     # labels still prune what was vouched for
     sender = _obj(d.get("sender"), "sender")
     user = issue.get("user")
     return Event("github", f"{repo}#{n}", _summary(issue.get("title", "")),
-                 _labels(issue.get("labels", []), "issue.labels"), added, _principal(sender.get("login")), None,
-                 _principal(user.get("login")) if isinstance(user, dict) else None)
+                 _labels_or_none(issue.get("labels"), "issue.labels"), added, _principal(sender.get("login")), None,
+                 _principal(user.get("login")) if isinstance(user, dict) else None, removed=removed)
 
 
 def _linear(d: dict) -> Event | None:
@@ -173,8 +189,8 @@ def _linear(d: dict) -> Event | None:
         raise BadPayload("not a Linear webhook")
     data = _obj(d.get("data"), "data")
     key = _s(data.get("identifier"), "data.identifier", LINEAR_KEY)
-    objs = data.get("labels", [])
-    labels = _labels(objs, "data.labels")
+    objs = data.get("labels")
+    labels = _labels_or_none(objs, "data.labels")
     added = None
     prev = d.get("updatedFrom")
     if isinstance(prev, dict) and isinstance(prev.get("labelIds"), list) and isinstance(objs, list):
@@ -188,13 +204,14 @@ def _linear(d: dict) -> Event | None:
 
 
 def _generic(d: dict) -> Event | None:
-    extra = set(d) - {"key", "summary", "labels", "added_labels", "actor", "reporter"}
+    extra = set(d) - {"key", "summary", "labels", "added_labels", "removed_labels", "actor", "reporter"}
     if extra:
         raise BadPayload("unknown keys")
     actor = _obj(d.get("actor"), "actor")
     if set(actor) - {"id", "groups"}:
         raise BadPayload("unknown actor keys")
     added = _labels(d["added_labels"], "added_labels") if "added_labels" in d else None
+    removed = _labels(d["removed_labels"], "removed_labels") if "removed_labels" in d else ()
     return Event("generic", _s(d.get("key"), "key", GENERIC_KEY), _summary(d.get("summary", "")),
                  _labels(d.get("labels"), "labels"), added, _principal(actor.get("id")), _groups(actor.get("groups")),
-                 _principal(d.get("reporter")))
+                 _principal(d.get("reporter")), removed=removed)

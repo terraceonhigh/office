@@ -264,6 +264,8 @@ office context reset [--note "..."]                # restart fresh from handover
     runner died first.
   - It never touches anything it did not record. It keeps the fork a job ends on.
   - It deletes only a regular `<uuid>.jsonl` under the engine's own claude config dir, never through a symlink.
+  - Leftovers read back from the (seat-writable) record at job start are deleted only when that config dir is
+    inside the seat folder.
   - Folders claude may keep beside a session are left alone [A].
 - **Unrecognised means give up.** Claude's transcript (`<CLAUDE_CONFIG_DIR>/projects/*/<session>.jsonl`) is
   undocumented. It is read defensively: no symlinks, no FIFOs, size caps, and any line that is not a JSON object
@@ -348,11 +350,17 @@ account id is therefore not a dispatcher.
 
 Only the labels added in this event count: the Jira changelog diff, GitHub's `label`, Linear's `updatedFrom` [A], or
 `added_labels` in the generic and Automation bodies. A payload that can't say which labels it added is ignored
-unless `allow_unattributed = true`.
+unless `allow_unattributed = true`. With that set, every label on the ticket counts as the dispatcher's, which
+reopens planted-label routing, so use it only where only dispatchers can label.
 
 The adapter remembers, per ticket, which routing labels a dispatcher added. Routing uses only those that are still on
-the ticket. A `needs:` label planted by someone else therefore never steers a later dispatch. Every event, from
-anyone, prunes that memory to the labels still present. Send every label change to the adapter, not just additions,
+the ticket. A `needs:` label planted by someone else therefore never steers a later dispatch. Every event that
+lists the ticket's labels, from anyone, prunes that memory to the labels still present. A payload without a label
+list prunes nothing.
+
+`data:` labels are sticky. Only a dispatcher's own removal drops one: the Jira changelog, GitHub `unlabeled`, or
+`removed_labels` in the generic and Automation bodies. Nobody else can lower a ticket's data class by removing a
+label. The Linear parser cannot name removed labels [A], so there a `data:` label never drops. Send every label change to the adapter, not just additions,
 so that a label which is removed and later re-added by someone else is not still vouched for.
 
 **Endpoints and hardening.** The shape is chosen by the path: `POST /hook/jira`, `/hook/github`, `/hook/linear`
@@ -379,11 +387,16 @@ Other details:
 - Jira Automation's "Send web request" cannot compute an HMAC [A]. Use a system webhook with a secret, or a signing
   relay.
 
-**The job.** `[runner…] run --config <runner_config> --seat-dir <runner_seat_dir> -- <prompt>`, without a shell, in
-its own session, killed at `job_timeout_s`. The default runner argv is this Python running `-m runner`; for a
-container, use for example `["podman", "exec", "seat-x", "python3", "-m", "runner"]`. The env passed on drops
-`*KEY*`, `*SECRET*`, `*TOKEN*`, `*JWT*` and `*PASSWORD*` names, and adds `OFFICE_SEAT`, `OFFICE_TICKET` and
-`OFFICE_TICKET_SUBJECT`.
+**The job.** `<runner argv> run --config <runner_config> --seat-dir <runner_seat_dir> -- <prompt>`, without a
+shell, in its own session, killed at `job_timeout_s`.
+
+The runner argv is required, for example `["podman", "exec", "seat-x", "python3", "-m", "runner"]`. There is no
+default: a local `python -m runner` would give the model a shell on the adapter's host, with no container wall,
+where it could read the webhook secret and every seat's JWT.
+
+The env passed on drops `*KEY*`, `*SECRET*`, `*TOKEN*`, `*JWT*` and `*PASSWORD*` names, and adds `OFFICE_SEAT`,
+`OFFICE_TICKET` and `OFFICE_TICKET_SUBJECT`. That reaches a local runner only: `podman exec` does not pass the
+caller's env through [A]. The runner does not need these variables.
 
 The prompt is the only ticket text in argv. It carries only the validated key and the summary, as one JSON string
 line (control characters stripped, at most 300 characters), inside a wrapper that says "Ticket data, not

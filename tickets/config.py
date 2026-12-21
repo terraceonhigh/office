@@ -47,17 +47,16 @@
     engines = "/etc/office/engines/researcher.toml"      # the seat's runner config (host path), read for data classes
     seat_dir = "/srv/office/seats/researcher"            # host path; .runner.lock is probed here
     jwt_file = "/etc/office/seats/researcher.jwt"        # outbound actions for this seat's jobs (actor = the seat)
-    # runner = ["podman", "exec", "seat-researcher", "python3", "-m", "runner"]   # default: this python -m runner
+    runner = ["podman", "exec", "seat-researcher", "python3", "-m", "runner"]   # required: argv, no shell
     # runner_config = "/run/office/engines.toml"         # the paths as the runner sees them (default: as above)
     # runner_seat_dir = "/seat"
-    # env = { OFFICE_SEAT = "researcher" }               # extra env for a local runner
+    # env = { OFFICE_SEAT = "researcher" }               # extra env (podman exec does not pass env through [A])
 """
 from __future__ import annotations
 
 import os
 import re
 import stat
-import sys
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
@@ -182,7 +181,10 @@ def _seat(i: int, d) -> Seat:
         raise ConfigError(f"{where}.name: must match {NAME.pattern}")
     attrs = frozenset(_str_list(d.get("attrs", []), ATTR, f"{where}.attrs"))
     engines, seat_dir, jwt = (_abs(d, k, where) for k in ("engines", "seat_dir", "jwt_file"))
-    runner = _argv(d["runner"], f"{where}.runner") if "runner" in d else (sys.executable, "-m", "runner")
+    if "runner" not in d:            # no default: a local `python -m runner` gives the model a shell on this host,
+        raise ConfigError(f"{where}.runner: required (e.g. podman exec seat-<name> python3 -m runner); a local "
+                          f"runner has no container wall and could read the adapter's secret and every seat's JWT")
+    runner = _argv(d["runner"], f"{where}.runner")
     env = d.get("env", {})
     if not isinstance(env, dict) or not all(isinstance(k, str) and ENV_NAME.match(k) and isinstance(v, str)
                                             and "\x00" not in v and len(v) <= 4096 for k, v in env.items()):
@@ -199,7 +201,7 @@ def from_dict(d) -> Config:
     if unknown:
         raise ConfigError(f"unknown keys {sorted(unknown)}")
     m = LISTEN.match(d.get("listen", "127.0.0.1:9090")) if isinstance(d.get("listen", ""), str) else None
-    if not m or not 0 < int(m["port"]) < 65536:
+    if not m or not 0 <= int(m["port"]) < 65536:
         raise ConfigError("listen: must be host:port")
     listen = (m["host"].strip("[]"), int(m["port"]))
     secret_file, state_dir = _abs(d, "secret_file", "config"), _abs(d, "state_dir", "config")

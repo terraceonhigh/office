@@ -694,8 +694,10 @@ DESIGN section 9. `python -m runner check [--config FILE]` and `python -m runner
   - Deletion removes only `<claude config dir>/projects/<dir>/<uuid>.jsonl`, where the config dir is derived from
     the engine config, never from the record. It is never done through a symlink (config dir, projects dir, project
     dir or the file itself).
-  - The record is seat-writable. A forged entry can only name a transcript under the seat's own claude config dir,
-    which the seat could delete itself.
+  - The record is seat-writable, so at job start it is acted on only when the engine's claude config dir is inside
+    the seat folder (a `sub:` login, or `HOME`/`CLAUDE_CONFIG_DIR` under the seat), where a forged entry names
+    nothing the seat could not delete itself. Otherwise those leftovers stay and the runner says so. Forks deleted
+    within a job are known from `system/init`, held in memory, never read back from the file.
 - **Engine `context_window`** (optional integer, 1000 to 100M): the window `office context list` measures against.
   It is not part of the engine key, so adding it keeps cooldowns.
 - **Restart prompt.** After a failover the prompt is prefixed with `handover.md` and the last
@@ -764,8 +766,10 @@ authenticate the seat.
 - keyproxy: no seat authentication; bind it where only that seat can connect;
 - tickets: the gate's subject for a ticket job is the seat JWT's `office_subject`, not the labeller; the labeller is
   only in the adapter's own audit log (fix: a short-lived per-job JWT carrying `office_subject`);
-- tickets: HMAC does not stop a replay of a captured delivery that carries no delivery id; dedupe bounds it to one
-  job per ticket at a time;
+- tickets: HMAC does not stop a replay of a captured signed body. The delivery-id header is not covered by the MAC,
+  so the delivery-id check absorbs only honest retries; dedupe bounds a replay to one job per ticket at a time;
+- tickets: provenance memory is bounded (5000 tickets, 64 labels each); an evicted ticket falls back to
+  `default_data_class`, which should therefore be the strict one;
 - tickets: label provenance needs every label change sent to the adapter; a removal it never sees, then a re-add by
   a non-dispatcher, still counts as vouched for;
 - tickets: a stale entry is detected by its owner's pid; pid reuse can keep one alive (it then blocks that ticket);

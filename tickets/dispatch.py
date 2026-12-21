@@ -210,14 +210,17 @@ class Dispatcher:
     def handle(self, ev: Event) -> dict:
         """Never raises for a bad event (StoreError, for a broken state file, does: the server answers 503)."""
         cfg = self.cfg
-        current = {x for x in ev.labels if valid_label(x)}
+        current = None if ev.labels is None else {x for x in ev.labels if valid_label(x)}
         ignored = None
         added = ev.added
-        if not self.is_dispatcher(ev):
+        dispatcher = self.is_dispatcher(ev)
+        if not dispatcher:
             ignored = "the actor is not a dispatcher"
         elif added is None and not cfg.allow_unattributed:
             ignored = "the payload does not say which labels this event added"
-        added = [x for x in (ev.labels if added is None else added) if valid_label(x)]
+        if added is None and ev.labels is None:
+            ignored = ignored or "the payload carries no labels"
+        added = [x for x in ((ev.labels or ()) if added is None else added) if valid_label(x)]
         mine = [x for x in added if self._routing_label(x)] if ignored is None else []
         triggered = (cfg.trigger_label in added) if cfg.trigger_label else any(
             x.startswith(cfg.needs_prefix) for x in mine)
@@ -225,12 +228,18 @@ class Dispatcher:
             if self.store.seen(d, ev.delivery):
                 outcome = "replay"
             else:
-                # Every authenticated event, a dispatcher's or not, prunes what was vouched for to the labels still
-                # on the ticket: a label removed and later re-added by someone else is not vouched for any more.
+                # Every authenticated event that lists the ticket's labels prunes the vouched needs: (and trigger)
+                # labels to those still there: one removed and later re-added by someone else is not vouched for any
+                # more. data: labels are sticky: only a dispatcher's own removal (this event's removed list) drops
+                # one, so nobody else can lower the data class by removing a label. No label list: no pruning.
                 if ev.key in d["vouched"]:
-                    d["vouched"][ev.key] = [x for x in d["vouched"][ev.key] if x in current]
+                    gone = set(ev.removed) if dispatcher else set()
+                    d["vouched"][ev.key] = [x for x in d["vouched"][ev.key]
+                                            if (x in gone) is False and (
+                                                x.startswith(cfg.data_prefix) or current is None or x in current)]
                 vouched = self.store.vouch(d, ev.key, mine) if mine else list(d["vouched"].get(ev.key, []))
-                effective = [x for x in vouched if x in current]
+                effective = [x for x in vouched
+                             if current is None or x in current or x.startswith(cfg.data_prefix)]
                 if ignored is not None:
                     outcome = "ignored"
                 elif not triggered:
@@ -245,7 +254,7 @@ class Dispatcher:
                                "reporter": ev.reporter, "source": ev.source, "needs": list(r.needs),
                                "classes": list(r.classes),
                                "remove": [x for x in effective if x.startswith(cfg.needs_prefix)]
-                               + ([cfg.trigger_label] if cfg.trigger_label in current else [])}
+                               + ([cfg.trigger_label] if cfg.trigger_label in (current or added) else [])}
                         outcome = self.store.claim(d, ev.key, choice.seat, job, self.clock())
         if outcome == "replay":
             self.audit("ignored", ev, reason="replayed delivery")

@@ -51,7 +51,7 @@ def world(tmp_path):
 
     def seat(n, attrs):
         return {"name": n, "attrs": attrs, "engines": str(etc / f"{n}.toml"), "seat_dir": str(seats / n),
-                "jwt_file": str(etc / f"{n}.jwt")}
+                "jwt_file": str(etc / f"{n}.jwt"), "runner": [sys.executable, "-m", "runner"]}
 
     d = {"secret_file": str(etc / "secret"), "state_dir": str(state), "default_data_class": "confidential",
          "dispatchers": {"users": [f"jira:{BOSS}", f"generic:{BOSS}", "github:boss"], "groups": ["jira:dispatch"]},
@@ -184,12 +184,13 @@ def test_label_planted_by_non_dispatcher_never_routes(world):
 
 
 def test_removed_then_readded_by_someone_else_is_not_vouched(world):
-    disp = world.make()
-    disp.handle(jira(labels=("data:public",), added=("data:public",)))       # vouched, no trigger
-    disp.handle(jira(labels=(), added=(), actor=GRUNT))                       # someone removed it
-    disp.handle(jira(labels=("data:public",), added=("data:public",), actor=GRUNT))   # and re-added it
-    out = disp.handle(jira(labels=("data:public", "needs:web"), added=("needs:web",)))
-    assert out["status"] == "unroutable"                       # back to the default class: beta can't take it
+    disp = world.make(trigger_label="agent-go")
+    disp.handle(jira(labels=("needs:rust",), added=("needs:rust",)))                 # vouched, no trigger
+    disp.handle(jira(labels=(), added=(), actor=GRUNT))                               # someone removed it
+    disp.handle(jira(labels=("needs:rust",), added=("needs:rust",), actor=GRUNT))    # and re-added it
+    out = disp.handle(jira(labels=("needs:rust", "needs:python", "data:public", "agent-go"),
+                           added=("needs:python", "data:public", "agent-go")))
+    assert out["seat"] == "alpha"                    # needs:rust no longer counts (python+rust: no seat)
 
 
 def test_unattributed_payload_ignored_unless_allowed(world):
@@ -609,12 +610,13 @@ def test_dispatcher_ids_are_namespaced_by_source(world):
 
 
 def test_unlabeled_event_prunes_provenance(world):
-    disp = world.make()
-    disp.handle(gh_event("labeled", ["data:public"], "data:public"))                    # vouched
-    disp.handle(gh_event("unlabeled", [], sender="someone"))                            # removed by anyone
-    disp.handle(gh_event("labeled", ["data:public"], "data:public", sender="someone"))  # re-added: not vouched
-    out = disp.handle(gh_event("labeled", ["data:public", "needs:web"], "needs:web"))
-    assert out["status"] == "unroutable"                                                # default class again
+    disp = world.make(trigger_label="agent-go")
+    disp.handle(gh_event("labeled", ["needs:rust"], "needs:rust"))                    # vouched
+    disp.handle(gh_event("unlabeled", [], "needs:rust", sender="someone"))            # removed by anyone
+    disp.handle(gh_event("labeled", ["needs:rust"], "needs:rust", sender="someone"))  # re-added: not vouched
+    disp.handle(gh_event("labeled", ["needs:rust", "needs:python"], "needs:python"))
+    out = disp.handle(gh_event("labeled", ["needs:rust", "needs:python", "agent-go"], "agent-go"))
+    assert out["seat"] == "alpha"                    # needs:rust no longer counts (python+rust: no seat)
 
 
 def test_a_crashing_spawn_never_leaves_the_ticket_stuck(world):
@@ -680,3 +682,70 @@ def test_huge_numbers_and_label_floods_are_bad_payloads():
     flood = json.dumps({"key": "K-1", "labels": ["x"] * 201, "actor": {"id": "a"}}).encode()
     with pytest.raises(BadPayload):
         parse("generic", flood)
+
+
+def test_missing_label_list_prunes_nothing(world):
+    disp = world.make()
+    disp.handle(jira(labels=("data:public",), added=("data:public",)))              # vouched
+    body = {"webhookEvent": "comment_created", "user": {"accountId": GRUNT},
+            "issue": {"key": "OPS-7", "fields": {"summary": "s"}}, "changelog": {"items": []}}
+    ev = parse("jira", json.dumps(body).encode())
+    assert ev.labels is None
+    disp.handle(ev)                                                                    # no labels field: no prune
+    out = disp.handle(jira(labels=("data:public", "needs:web"), added=("needs:web",)))
+    assert out["seat"] == "beta"
+
+
+def test_non_dispatcher_cannot_lower_the_data_class(world):
+    disp = world.make(default_data_class="public")
+    disp.handle(jira(labels=("data:confidential",), added=("data:confidential",)))  # boss: confidential
+    disp.handle(jira(labels=(), added=(), actor=GRUNT))                               # grunt removes it
+    out = disp.handle(jira(labels=("needs:web",), added=("needs:web",)))
+    assert out["status"] == "unroutable" and "confidential" in out["reason"]          # still confidential
+    disp.handle(jira(key="OPS-8", labels=("data:confidential",), added=("data:confidential",)))
+    removal = {"webhookEvent": "jira:issue_updated", "user": {"accountId": BOSS},
+               "issue": {"key": "OPS-8", "fields": {"summary": "s", "labels": []}},
+               "changelog": {"items": [{"field": "labels", "fromString": "data:confidential", "toString": ""}]}}
+    ev = parse("jira", json.dumps(removal).encode())
+    assert ev.removed == ("data:confidential",)
+    disp.handle(ev)                                                                    # boss removes it: ok
+    assert disp.handle(jira(key="OPS-8", labels=("needs:web",), added=("needs:web",)))["seat"] == "beta"
+
+
+def test_runner_argv_is_required(world):
+    raw = dict(world.raw)
+    raw["seats"] = [{k: v for k, v in raw["seats"][0].items() if k != "runner"}]
+    with pytest.raises(TC.ConfigError, match="runner"):
+        TC.from_dict(raw)
+
+
+def test_check_build_and_recover_at_startup(world, tmp_path):
+    import tomllib  # noqa: F401  (the config below is written by hand)
+    from tickets.server import build, main
+    raw = dict(world.raw, listen="127.0.0.1:0")
+    lines = []
+    for k, v in raw.items():
+        if not isinstance(v, (dict, list)):
+            lines.append(f"{k} = {json.dumps(v)}")
+    for k in ("dispatchers", "data_classes", "gateway", "tools"):
+        lines.append(f"[{k}]")
+        lines += [f"{kk} = {json.dumps(vv)}" for kk, vv in raw[k].items()]
+    for seat in raw["seats"]:
+        lines.append("[[seats]]")
+        lines += [f"{kk} = {json.dumps(vv)}" for kk, vv in seat.items()]
+    cfgp = tmp_path / "tickets.toml"
+    cfgp.write_text("\n".join(lines) + "\n")
+    p = subprocess.run([sys.executable, "-m", "tickets", "check", "--config", str(cfgp)], cwd=ROOT,
+                       capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+    assert p.returncode == 0 and json.loads(p.stdout)["seats"] == ["alpha", "beta", "gamma"], p.stdout + p.stderr
+    assert main(["check", "--config", str(tmp_path / "missing.toml")]) == 2
+    with Store(world.state).tx() as d:                                     # a queued job left by a dead adapter
+        d["tickets"]["OPS-1"] = {"seat": "alpha", "status": "queued", "again": False, "owner": [2 ** 22 + 9, "x"],
+                                 "since": 0, "job": {"key": "OPS-1", "summary": "s", "remove": []}}
+    cfg, disp, httpd = build(str(cfgp), spawn=world.spawn, workers=False, office=lambda *a: 0)
+    try:
+        disp.recover()
+        disp.drain()
+        assert [x[0] for x in world.spawns] == ["alpha"]
+    finally:
+        httpd.server_close()

@@ -642,7 +642,7 @@ def test_failed_compact_fork_is_removed_on_the_reset(rig):
     assert not p[S2].exists() and p[S3].exists() and (rig.cfg / "projects" / "-seat" / f"{S1}.jsonl").exists()
 
 
-def test_confirmed_fork_and_the_last_fork_are_kept(rig):
+def test_the_fork_a_job_ends_on_is_kept(rig):
     t, ids = session_with_tools()
     t.write(rig.cfg)
     p = transcripts(rig.cfg, S2, S3)
@@ -654,20 +654,53 @@ def test_confirmed_fork_and_the_last_fork_are_kept(rig):
     assert X.read_forks(rig.seat) == []
 
 
+def sub_runner(rig):
+    eng = from_dict({"engines": [{"harness": "claude", "model": "m", "auth": "sub:claude-x"}]})
+    env = {"PATH": f"{rig.seat.parent / 'bin'}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+           "FAKE_DIR": str(rig.seat.parent / "fake"), "OFFICE_SEAT_ROOT": "/seat", "HOME": str(rig.seat.parent)}
+    return Runner(eng, rig.seat, env=env, sleep=lambda s: None, liveness_s=20, announce=rig.lines.append)
+
+
 def test_leftover_record_from_a_dead_runner(rig, tmp_path):
-    p = transcripts(rig.cfg, S2, S3)
+    home = rig.seat / "home" / "claude-x"                         # sub: login: the config dir is in the seat
+    p = transcripts(home, S2, S3)
     outside = tmp_path / "outside"
     outside.mkdir()
     (outside / f"{S3}.jsonl").write_text("{}\n")
-    (rig.cfg / "projects" / "link").symlink_to(outside)        # a symlinked project dir is never entered
+    (home / "projects" / "link").symlink_to(outside)              # a symlinked project dir is never entered
     (rig.seat / X.FORKS_NAME).write_text(json.dumps({"version": 1, "forks": [
-        {"session_id": S2, "engine": "claude/m/-/none"},          # ours: removed
+        {"session_id": S2, "engine": "claude/m/-/sub:claude-x"},  # ours: removed
         {"session_id": S3, "engine": "claude/other/-/none"},      # not one of this seat's engines: left alone
-        {"session_id": "../../x", "engine": "claude/m/-/none"}]}))
+        {"session_id": "../../x", "engine": "claude/m/-/sub:claude-x"}]}))
     rig.steps({"events": claude_ok(S1)})
-    assert rig.runner().run("do the task").status == "ok"
+    assert sub_runner(rig).run("do the task").status == "ok"
     assert not p[S2].exists() and p[S3].exists() and (outside / f"{S3}.jsonl").exists()
     assert X.read_forks(rig.seat) == []
+
+
+def test_leftover_record_never_reaches_a_config_dir_outside_the_seat(rig):
+    p = transcripts(rig.cfg, S2)                                  # CLAUDE_CONFIG_DIR outside the seat folder
+    (rig.seat / X.FORKS_NAME).write_text(json.dumps({"version": 1, "forks": [
+        {"session_id": S2, "engine": "claude/m/-/none"}]}))      # forged by the seat
+    rig.steps({"events": claude_ok(S1)})
+    assert rig.runner().run("do the task").status == "ok"
+    assert p[S2].exists() and any("outside the seat folder" in x for x in rig.lines)
+
+
+def test_confirmed_cut_fork_survives_a_later_failed_compact(rig):
+    t, ids = session_with_tools()
+    t.write(rig.cfg)
+    p = transcripts(rig.cfg, S2, S3)
+    s4 = "44444444-4444-4444-8444-444444444444"
+    rig.steps({"events": claude_ok(S1), "write": {REQ: req("cut", ids["r1"])}},
+              {"events": claude_ok(S2), "write": {REQ: req("compact")}},          # the cut fork: confirmed
+              {"events": [{"type": "system", "subtype": "init", "session_id": S3},
+                          {"type": "result", "subtype": "error_during_execution", "is_error": True}], "exit": 1},
+              {"events": claude_ok(s4)})
+    assert rig.runner().run("do the task").status == "ok"
+    compact = rig.launches()[2]
+    assert flags(compact)["resume"] == S2 and flags(compact)["fork"]
+    assert p[S2].exists() and not p[S3].exists()
 
 
 def test_delete_session_never_follows_symlinks(tmp_path):

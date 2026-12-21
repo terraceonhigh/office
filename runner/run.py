@@ -314,8 +314,8 @@ class Runner:
                 return JobResult("config", EXIT_CONFIG, detail=str(x))
             self._forks = {}
             leftover = X.read_forks(self.seat_dir)          # forks of a runner that died mid-launch: orphans
-            for f in leftover:
-                self._delete_fork(f["session_id"], f["engine"])
+            for f in leftover:                             # the record is seat-writable: only inside the seat
+                self._delete_fork(f["session_id"], f["engine"], only_inside_seat=True)
             if leftover:
                 X.write_forks(self.seat_dir, [])
             try:
@@ -410,11 +410,18 @@ class Runner:
             X.write_forks(self.seat_dir, [{"session_id": s, "engine": k} for s, k in self._forks.items()])
             self._forks_on_disk = bool(self._forks)
 
-    def _delete_fork(self, session_id: str, engine_key: str) -> None:
+    def _delete_fork(self, session_id: str, engine_key: str, only_inside_seat: bool = False) -> None:
+        """only_inside_seat: for ids read back from the seat-writable record. A forged id is then harmless only if
+        the config dir is inside the seat folder (the seat could delete those files itself); a config dir outside
+        it (CLAUDE_CONFIG_DIR or HOME elsewhere) is left alone. Ids learned in this job come from system/init."""
         e = next((x for x in self.engines.engines if x.key == engine_key and x.harness == "claude"), None)
         if e is None:                                  # not one of this seat's claude engines: leave it alone
             return
-        if X.delete_session(X.claude_config_dir(self.env, self.seat_dir, e.auth), session_id):
+        cfg_dir = X.claude_config_dir(self.env, self.seat_dir, e.auth)
+        if only_inside_seat and not _inside(cfg_dir, self.seat_dir):
+            self.announce(f"left fork {session_id} alone: its config dir is outside the seat folder")
+            return
+        if X.delete_session(cfg_dir, session_id):
             self.announce(f"removed orphan fork {session_id}")
 
     def _sweep_forks(self, keep: str | None) -> None:
