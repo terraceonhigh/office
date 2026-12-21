@@ -689,12 +689,144 @@ absolute entries are refused before the bench is read, exactly as before (`tool 
 
 **The seat's channel:** gateway target `office` (stub upstream `gate/office_target.py`, served by the gate on
 `OFFICE_TARGET_LISTEN`, loopback). `Gate.selfservice(actor, tool, args)` answers `warrants`, `cases`, `petition`,
-`appeal`, `docket`, `rule`. The actor is the gateway's `jwt.sub`, unknown arguments are refused, and agent judges and
+`appeal`, `docket`, `rule`, and with `Gate(constitution=...)` (set when `OFFICE_GENERATIONS_DIR` is) `amendments`
+and `amend_vote` (3.8). The actor is the gateway's `jwt.sub`, unknown arguments are refused, and agent judges and
 clerks rule only this way (the host CLI's `--as` accepts humans only).
 
 **Reports, never applied:** `office-gate courts stats` (per class: advisory opinions that matched an all-human
 bench's ruling) and `office-gate precedent export` (live allow precedents and tools allowed at least N times, as
 candidate policy entries: ask to allow, appealable deny to ask).
+
+### 3.8 Constitution and generations (`constitution/`; stdlib)
+
+Optional. Without an `office.toml`, nothing in 3.1–3.7 changes. Host CLI: `python -m constitution` (`office-gen`),
+never in a seat.
+
+**office.toml.** Top-level keys:
+- `constitution`, `seats`, `gateway`, `tickets`, `deploy`;
+- the bench file's keys at top level: `court`, `identities`, `tiers`, `classes`, `conflicts`, `courts`,
+  `autonomy_acknowledged`.
+
+`[seats.<seat>]` (seat ids match `SEAT_RE`):
+- `brief`: a relative path, no `..`, no symlink, at most 1 MiB;
+- `attrs`, `engines`, `requires`;
+- the policy's `sponsor`, `approval_ttl_s`, `pending_ttl_s`, `tools` and `caps`;
+- `tickets`: the adapter's `[[seats]]` row without `name` and `attrs`.
+
+`render(doc, base_dir)` returns `{path: bytes}` for the files in the README table, and loads each piece with its own
+loader:
+- `Policy.from_bytes`;
+- `Bench` plus `uncovered`;
+- `runner.config.from_dict`;
+- `tickets.config.from_dict`;
+- `deploy.check_config.check(config, policies, bench)`, after setting `mcpAuthorization.rules` to `cel_rules`. A
+  `rules` key in `[gateway]` is refused.
+
+A tickets row's `engines` defaults to `<deploy.current>/engines/<seat>.toml`. `constitution/tomlw.dumps` is
+deterministic, and `tomllib.loads(dumps(d)) == d`. `from_pieces` is render's inverse, and render(from_pieces(x)) == x
+holds for the example configs.
+
+**[constitution]** (`check_constitution`; a [[courts]] graph is required):
+
+| Key | Rule |
+|---|---|
+| `amendment_court`, `entrenched_court` | configured courts (default: the amendment court) whose jurisdiction lists `class:amendment` |
+| `ordinary_quorum` | `"majority"`, an integer, or a fraction `"a/b"` (default `"majority"`) |
+| `entrenched_quorum` | the same forms (default `"2/3"`) |
+| `entrenched` | extra path globs |
+| `sovereign` | `{members, quorum}`: known identities that sit on the entrenched court; agents only with `agents_may_amend = "all"` |
+| `root_key` | `ed25519:<64 hex>` |
+| `agents_may_amend` | `none` \| `ordinary` \| `all`; anything but `none` needs `autonomy_acknowledged` (exact phrase) here and in the bench |
+| `ttl_s`, `ruling_ttl_s` | seconds (default 7 days each) |
+
+`class:amendment` is reserved in the bench: it needs no `[[classes]]` entry, a class of that name is refused, and no
+call is classified as it.
+
+**Generations** (`constitution/gens.py`).
+- Build: `generations/<n>/` (n = the highest + 1), written under `.build-*` and renamed into place under a flock on
+  `generations/.lock`. Files are 0444, directories 0555.
+- `manifest.json`: canonical JSON `{v: 1, generation, created_at, source_sha256, files: {path: sha256}}`, with the
+  exact file set. It excludes `manifest.json`, `manifest.sig` and `root.sig`.
+- `manifest.sig` = hex HMAC-SHA256(constitution key, manifest bytes). The key file has the gate key's rules and is a
+  separate file.
+- The generation hash is sha256(manifest bytes).
+- `root.sig` (generation 0 only) = Ed25519 by the pinned root key over canonical `{v: 1, action: "genesis",
+  generation: 0, manifest: <hash>}`, and generation 0's `root_key` must equal the pin.
+- `current`: a symlink to `^(0|[1-9][0-9]{0,8})$`, replaced with `rename`.
+- `verify(n)` reads from directory fds with `O_NOFOLLOW`. Only regular files are allowed, at the top and in
+  `policies/`, `engines/` and `briefs/`. The file set and every hash must match, the MAC must verify, and
+  `generation == n`. Anything else is GenError.
+- `Generations(dir, key=None)` is the gate's read-only view: it checks structure and hashes, not the MAC or the root
+  signature, and cannot build, attach or flip.
+
+**Diff** (`constitution/diff.py`).
+- `normalize` keys everything by name, maps `gate` to `ask` and `deny` + appealable to `deny(appealable)`, and fills
+  in defaults.
+- `sovereignty` resolves through the bench:
+  - the principals (role tags), as `[id, kind, lineage]`;
+  - the sovereign members and quorum;
+  - each amendment court's resolved members, binding, quorum and panel size;
+  - `root_key`, `agents_may_amend` and both autonomy acknowledgements.
+- `changes` is a recursive dict diff.
+- A change is entrenched when its dotted path matches a pattern (fnmatch, or a prefix at a `.`). The patterns are:
+  - `constitution`, `sovereignty`, `autonomy_acknowledged`, `deploy`, `tickets`, `seats.*.tickets`;
+  - `courts.<amendment_court>` and `courts.<entrenched_court>` of either generation;
+  - either generation's `entrenched`.
+- `affected_seats` are the seats with any change. `widened` covers:
+  - a tool added as non-deny, or whose mode moved up (deny < deny(appealable) < ask < allow);
+  - an argument changed, unless only `strict_args` was turned on;
+  - a cap changed or removed;
+  - a new seat.
+
+**Amendments** (`constitution/amend.py`; tables `amendments`, `generation_switches`, `root_nonces`; votes, opinions
+and filings are `court_events`, with `case_id` = the amendment id).
+- `propose(n, proposer)`:
+  - The proposer is an identity of the constitution in force; a human on the CLI. An agent may not propose a change
+    to its own seat.
+  - It classifies current → n. Court: `entrenched_court` if entrenched, else `amendment_court`.
+  - Bench: the court's members, minus agents whose own seat (or lineage) the diff affects. Agents bind only if the
+    court is `binding = "any"` and `agents_may_amend` is `all`, or `ordinary` on an ordinary amendment. Other
+    agents are advisory.
+  - Quorum q: the largest of the court's quorum, `quorum_of(spec, n_full)` and, if entrenched, `n_full // 2 + 1`.
+    `n_full` counts the binding-eligible members before exclusions.
+  - Entrenched: `sovereign.quorum` among the sovereign members' ayes.
+  - Too few binding members for either quorum: `no_bench`. Deadline: `ttl_s`.
+- `vote(id, voter, aye|nay, to_hash, via)`:
+  - Humans vote on the host CLI, agents with `via="seat"` (the gate's `office` channel: `amendments`,
+    `amend_vote`). An advisory member's vote is an `amend_opinion`.
+  - `to_hash` must equal the target's. One vote per member.
+  - Granted when the ayes reach q and the sovereign ayes reach their quorum. Refused when either can no longer be
+    reached.
+  - The grant is a ruling `{v, amendment_id, kind, court, switches, from_gen, from_hash, to_gen, to_hash, ayes,
+    nays, quorum, sovereign_ayes, sovereign_quorum, autonomous, decided_at, expires_at}`, HMAC'd with the gate key.
+  - Past its deadline an open amendment expires. Any open or granted amendment whose `from_hash` is not the
+    current hash goes stale.
+- `in_force()` refuses when `current`'s hash is not the last recorded switch's `to_hash` (moved by hand).
+- `switch(n, amendment_id | genesis | statement + root_sig)` needs the constitution key. Under the flock and one
+  `BEGIN IMMEDIATE`, it re-verifies the target and then checks one of:
+  - genesis: nothing in force, n = 0, no switch on record;
+  - amendment: no drift; status granted; a valid signature; `to_hash`/`to_gen` = the target; `from_hash` = current;
+    `switches` = the count on record; not expired; `granted → enacted` with `rowcount == 1`;
+  - break-glass: Ed25519 over exactly-canonical `{v, action: "break-glass", generation, to, from, nonce, issued_at,
+    expires_at}` against the pin; `to`/`from`/`generation` match; not expired; the nonce inserted once.
+
+  It then voids (below), records the switch, appends an audit row (`target office`, `tool generation.switch`, actor
+  `constitution` or `root`), writes a court event (`generation_switch` or `break_glass`), marks other amendments
+  stale, and flips `current` as the last step in the transaction. After the commit it emits a JSON line (WARNING for
+  any root use), posts the webhook body `{kind: "constitution", event, ..., loud}`, and runs the reload plan.
+- Void: for each seat whose `policies/<seat>.toml` hash differs, or every seat at genesis:
+  - approvals pending or approved with another `policy_version` become `void`;
+  - live lifts become `withdrawn`;
+  - live precedents become `overruled`;
+  - live warrants whose body's `policy_version` differs become `revoked`.
+- `reload_plan`:
+  - `gateway` if `agentgateway.json` changed;
+  - `seat` for each changed `engines/<seat>.toml`;
+  - `tickets` if `tickets.toml` changed.
+
+  The argv comes from the `[deploy.reload]` of the generation in force before the switch (the target's at genesis),
+  with `{seat}` substituted. It runs without a shell or stdin and is bounded at 120 s.
+- `previous()`: the last switch whose `to_hash` is the current hash names the generation to roll back to.
 
 ## 4. deploy
 
@@ -886,6 +1018,23 @@ codex exec -m $OFFICE_MODEL -s read-only
     judge), agent votes bind only under the explicit autonomy acknowledgement, caps hold unless the quorum names an
     override the court allows, and the gateway routes only the marked call while the tool stays hidden.
 
+21. **Every switch is authorised** (3.8). `current` moves only:
+    - by genesis: generation 0, signed by the pinned root key, as the first switch ever;
+    - by an amendment ruling that the constitution in force granted. The ruling is bound to the from and to
+      manifest hashes and to the switch count, used once, and refused on drift;
+    - by a root-signed break-glass statement, whose nonce is used once.
+
+    Rollback is a switch. Every use of the root key is audited loudly.
+22. **Generations are immutable and verified** (3.8). The exact file set is checked, every file's sha256, the
+    manifest's MAC under a key the gate does not hold, and the generation number. No symlinks are followed. The
+    target is re-verified under the lock right before the flip.
+23. **Entrenched clauses need the supermajority and the sovereign** (3.8). The classifier compares resolved
+    sovereignty, not text. The mandatory entrenched paths cannot be removed. The constitution in force judges.
+    Agents bind only under `agents_may_amend` with the autonomy acknowledgement. An agent never sits on an amendment
+    that changes its own seat. Exclusions never lower a quorum, and a timeout never grants.
+24. **A switch voids what a policy change voids** (3.8), eagerly, for each seat whose policy changed: approvals,
+    warrants, lifts and precedents. So a rollback revives none of them.
+
 ## 8. Tests and per-component commands
 
 Run from the repo root as `(ulimit -c 0; ulimit -v 4000000; timeout 600 nice -n 10 .venv/bin/python -m pytest -q tests/...)`.
@@ -902,6 +1051,7 @@ Run from the repo root as `(ulimit -c 0; ulimit -v 4000000; timeout 600 nice -n 
 | live gateway (opt-in) | `tests/test_live_agentgateway.py`: `OFFICE_SMOKE=1 OFFICE_AGENTGATEWAY_BIN=/path/to/agentgateway` (checked with v1.8.1 linux-amd64, sha256 `69ed119d…bb191`); needs the `openssl` CLI; loopback only |
 | tickets | `tests/test_tickets.py` (loopback HTTP only; fake runner and `office`) |
 | warrants and courts | `tests/test_gate_court.py` (also `test_e_office_channel_warrant_and_agent_judge` in the live smoke) |
+| constitution and generations | `tests/test_constitution.py` (the OpenSSL cross-check runs only with the `openssl` CLI) |
 
 ## 9. runner (engines and failover)
 
@@ -1106,3 +1256,23 @@ authenticate the seat.
   their votes.
 - courts: a Pass is final once returned; a revocation that lands between the gate's Pass and the upstream run does
   not stop that one call (the same as approvals).
+- constitution: the gate reads the policy and the bench through `current/` separately. A decision that straddles a
+  flip can pair a policy from one generation with the bench of the next. Each is valid alone, and a coverage gap
+  fails closed (`no_bench`), but that pairing was never ratified as a whole. The window is one decision.
+- constitution: between a switch's verification and the gate's later reads, integrity rests on filesystem
+  permissions. The generations directory belongs to the registry and is read-only to the gate and unmounted in
+  seats. The gate checks hashes, not the MAC, on its amendment view only. `office-gen list` and `verify` detect
+  tampering after the fact.
+- constitution: a writer of the gate DB can delete `generation_switches` rows and so defeat the switch-count binding
+  of an old ruling (as for courts, only the bodies are signed). The DB is gate-user-only.
+- constitution: the reload commands in `deploy/office.example.toml` (systemctl unit names) and the unit wiring
+  (`OFFICE_POLICY_DIR` and the config paths through `current/`, the whole directory mounted read-only) have not been
+  booted [A].
+- constitution: the stdlib Ed25519 signer is not constant-time. Sign root statements on an offline machine, with
+  OpenSSL (the same bytes, tested) or this helper.
+- constitution: after an amendment rotates `root_key`, the pin (`OFFICE_ROOT_PUB_FILE`) must be updated by hand.
+  Until then, break-glass is checked against the old pin.
+- constitution: the first switch from hand-written files to rendered ones changes every policy version, so all open
+  grants are voided once.
+- constitution: amendment votes cannot be withdrawn (court votes can). A member who changes their mind votes nay on
+  a new proposal, or the sovereign lets the ruling expire unused.

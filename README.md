@@ -285,6 +285,8 @@ warning at start-up (so does `check_config`), and every audit row decided withou
 it serves on `OFFICE_TARGET_LISTEN` makes the name routable):
 - `office warrants`, `office cases`;
 - `office petition CALL_ID --text REASON` (the `call_id` comes in the refusal's data);
+- `office amendments`, `office amend_vote ID aye|nay --hash H` (agents on an amendment court, where the
+  constitution lets them vote; see "Constitution and generations");
 - `office appeal CASE_ID --text REASON` (to the next court up);
 - `office docket` and `office rule CASE_ID deny|leave|precedent|refer ... [--hash H] --reason` (agent judges and
   clerks, authenticated by their own JWT).
@@ -301,6 +303,151 @@ line.
 - `office-gate courts stats`.
 
 `--as` must be a known identity. On the host CLI that means a human: agents rule through their seat.
+
+## Constitution and generations
+
+Optional. Without an `office.toml`, the hand-written files above work exactly as before. With one, the whole office is
+one declarative file, and every change to it is a numbered, signed generation. A generation comes into force only by
+an amendment that the court graph grants, or by the offline root key. Think of NixOS generations, run by a court.
+SPEC 3.8 has the contract, and invariants 21 to 24 the guarantees.
+
+**One file.** `deploy/office.example.toml` declares:
+- the seats: brief, attributes, engine array, policy (allow / ask / deny entries, arguments, caps) and ticket entry;
+- the identities, the court graph and the bench settings;
+- the gateway config, without its rules;
+- the ticket adapter;
+- `[deploy]`: where `current` lives and the reload commands;
+- `[constitution]`.
+
+`python -m constitution check office.toml` renders the existing per-piece files and writes nothing:
+
+| Rendered | From |
+|---|---|
+| `policies/<seat>.toml` | `[seats.<seat>]` sponsor, ttls, tools, caps |
+| `bench.toml` | `[court]`, `[[identities]]`, `[[courts]]`, `[[tiers]]`, `[[classes]]`, `[conflicts]` |
+| `agentgateway.json` | `[gateway]`, plus `mcpAuthorization.rules` from `deploy.check_config.cel_rules` |
+| `engines/<seat>.toml` | `[seats.<seat>]` engines, requires |
+| `tickets.toml` | `[tickets]`, plus one `[[seats]]` row per `[seats.<seat>.tickets]` |
+| `briefs/<seat>.md` | a copy of the seat's brief file |
+
+Validation is not duplicated. Each piece goes through its own loader: `Policy.from_bytes`, `Bench`,
+`runner.config.from_dict` and `tickets.config.from_dict`. The gateway config goes through `deploy.check_config.check`
+with the bench, which also refuses an ask-list or appealable deny entry that has no court. Any problem refuses the
+whole render.
+
+The TOML writer is deterministic, so the same office.toml always gives the same bytes and no policy version moves on a
+rebuild. The first switch from hand-written files to rendered ones does change every policy version once, which voids
+the open grants. To start from an existing deployment, run `python -m constitution import --policies DIR [--bench F]
+[--gateway F] [--engines DIR] [--tickets F] > office.toml`. Rendering that gives the same files back (tested).
+
+**Generations.** `office gen` is the host CLI `python -m constitution` (`office-gen`). It is not part of the seat's
+`office` CLI, and it needs the repo checkout, because the gate image carries only what the gate needs.
+
+```sh
+export OFFICE_GENERATIONS_DIR=/var/lib/office/generations OFFICE_CONSTITUTION_KEY_FILE=/etc/office/constitution.key \
+       OFFICE_ROOT_PUB_FILE=/etc/office/root.pub OFFICE_GATE_DB=/var/lib/office/gate.db \
+       OFFICE_GATE_KEY_FILE=/run/office/gate.key
+office-gen build office.toml          # -> generations/<n>/, immutable, with a signed manifest
+office-gen list | verify N | diff A B
+office-gen propose N --as principal   # an amendment case; prints the target's manifest hash
+office-gen vote ID aye --as cfo --hash <to_hash>
+office-gen switch N --amendment ID    # only with a granted ruling for exactly this switch
+office-gen propose --rollback --as principal   # rollback is an amendment too
+```
+
+- **Layout.** A generation is built under a dot-name and renamed into place, so a half-written one never appears.
+  - Files are 0444, directories 0555.
+  - `manifest.json` lists the sha256 of every file, office.toml included, and the generation number.
+  - It is signed (`manifest.sig`) with the constitution key: an HMAC key in an owner-only file, separate from the
+    gate key. The gate never builds or switches anything, so a compromised gate cannot mint a generation.
+  - `current` is a relative symlink to a bare number, flipped with one `rename`.
+  - Verification reads every file without following symlinks. It refuses an extra file (a stray
+    `policies/<seat>.toml` the gate's glob would load), a missing or changed one, a symlink, a FIFO, an unknown
+    directory, a bad MAC, or a directory whose name is not the manifest's generation.
+- **Pointing the parts at it** [A: unit wiring not booted]:
+  - The gate: `OFFICE_POLICY_DIR=<generations>/current/policies`, `OFFICE_BENCH_FILE=<generations>/current/bench.toml`.
+    It re-reads both on every call, so a switch is in force for the next decision.
+  - agentgateway's config is `current/agentgateway.json`.
+  - A seat's engine file is `current/engines/<seat>.toml`.
+  - Mount the whole generations directory read-only, not single files: a bind-mounted file pins the old inode.
+  - After a switch, office-gen runs the reload commands for what changed: the gateway if `agentgateway.json`
+    changed, `seat@<seat>` for each changed engine file, the ticket adapter for `tickets.toml`. Policies and the
+    bench need none. The commands are `[deploy.reload]` argv lists, taken from the generation in force *before*
+    the switch, and the example's systemctl lines are [A]. Without them, the result lists what to reload by hand.
+- **Diff.** `office-gen diff A B` is semantic. It lists:
+  - seats added and removed;
+  - tools moving between allow, ask and deny (marked widens or narrows);
+  - argument, cap and engine changes;
+  - identities, courts and justices.
+
+  It classifies the change as ordinary or entrenched, and lists the seats it widens.
+
+**The amendment procedure.** A switch to any generation other than the current one is an amendment case. It is
+never applied directly.
+- **Which constitution judges.** The constitution in force, never the proposal's own. Its
+  `[constitution].amendment_court` hears ordinary amendments and `entrenched_court` entrenched ones. Both must list
+  the reserved jurisdiction `class:amendment`, which no call is ever classified as.
+- **The bench.** The court's members. Agents bind only where the constitution in force sets `agents_may_amend`, and
+  the court is `binding = "any"`. An agent whose own seat the amendment changes, or one of its lineage, never sits.
+- **Quorum.**
+  - Ordinary: `ordinary_quorum`, and never less than the court's own quorum.
+  - Entrenched: `entrenched_quorum` (a supermajority such as `"2/3"`, never less than a majority) *and*
+    `sovereign.quorum` among the ayes of `[constitution.sovereign].members`, who must sit on the entrenched court.
+  - Exclusions never lower the bar: the quorum is counted on the full bench.
+- **Votes.** Each vote names the target's exact manifest hash (`--hash`). Humans vote on the host CLI. Agents vote
+  only through their seat (`office amendments`, `office amend_vote ID aye --hash H`); the gate answers that from a
+  read-only view of the generations, without the constitution key.
+- **The ruling.** A grant is a ruling signed with the gate key. It binds the generation in force, the target's
+  manifest hash and the number of switches so far, and it expires after `ruling_ttl_s`. A switch:
+  - re-verifies every file of the target under the lock;
+  - uses the ruling once;
+  - refuses it if anything has switched since, even back to the same generation;
+  - refuses it if `current` was moved by hand.
+
+  Any other amendment filed against the old generation becomes stale. An open amendment past `ttl_s` expires,
+  and nothing is granted by a timeout.
+- **Ordinary or entrenched.** The classifier decides, not the proposer. These are always entrenched:
+  - `[constitution]` itself;
+  - `autonomy_acknowledged`;
+  - the amendment courts' own `[[courts]]` entries;
+  - `deploy`, `tickets` and `seats.*.tickets`, which hold argv that a host runs;
+  - the *resolved* sovereignty: the sovereign members, every `role:principal` or `role:sysadmin` identity, and the
+    amendment courts' members with their kind and lineage.
+
+  Comparing resolved sets is what stops an "ordinary" amendment from widening sovereignty sideways: tagging a new
+  identity `role:principal`, or adding one that a court's tag selector picks up. `entrenched = [...]` adds more
+  paths, as globs over the diff's dotted paths.
+- **Rollback** is an amendment to the generation that was in force before. That is found from the switch log, not
+  `n - 1`. Going back to a generation with a weaker constitution is judged by the stronger one in force (tested).
+- **What a switch voids.** For every seat whose policy file changed, it voids the open approvals, warrants, lifts and
+  precedents made under another policy version. It does this eagerly, so a later rollback to the old file revives
+  none of them. Open cases in courts that vanish fail closed (`no_bench`), as before.
+
+**Sovereignty and the root of trust.**
+- `[constitution.sovereign]` names who is sovereign (`members`, `quorum`). `root_key` is the offline break-glass
+  key, `ed25519:<hex>`.
+- **Ed25519, not HMAC.** `cryptography` is not a dependency, so `constitution/ed25519.py` implements RFC 8032 with
+  the stdlib. It is checked against the RFC vectors and against OpenSSL in both directions. An HMAC root secret was
+  rejected, because checking it would put the secret on the host it is meant to overrule.
+- **The pin.** The root public key is pinned outside Office's own state (`OFFICE_ROOT_PUB_FILE`, root-owned).
+  Generation 0's `root_key` must equal it. Otherwise anyone who could write the generations directory could mint
+  their own generation 0.
+- **Genesis.** Generation 0 needs `root.sig`: the root key's signature over the genesis statement
+  (`office-gen genesis-statement`). Sign it offline with `openssl pkeyutl -sign -rawin -inkey root.pem`, then run
+  `office-gen attach-root`. Genesis is the first switch only. Once any switch is on record, a missing `current` is
+  recovered by break-glass, never by a second genesis.
+- **Break-glass.** The root key can always switch:
+  1. `office-gen break-glass-statement N` prints `{from, to, generation, nonce, expires_at}`.
+  2. Sign it offline.
+  3. `office-gen switch N --break-glass STATEMENT --root-sig SIG`.
+
+  The nonce is used once. Every use of the root key (genesis too) writes an audit row (actor `root`, reason
+  `BREAK-GLASS ...`), a `court_events` row, a WARNING line on stderr and a webhook body with `loud: true`.
+- **Who can change the sovereign.** Only the sovereign quorum, through the entrenched court. Agents can only where
+  `agents_may_amend = "all"`, which loads only with `autonomy_acknowledged` set to the exact phrase in both
+  `[constitution]` and the bench (fully autonomous mode).
+- **Rotating the root key.** This is an entrenched amendment. Afterwards, update the pin: until then, break-glass
+  checks against the old pin.
 
 ## Engines and failover
 
@@ -458,7 +605,8 @@ availability for real OpenRouter ids without catalogue egress (`launchers/openco
 ## What v1 does NOT do
 
 - Not built in v1:
-  - a seat compiler (`seat.toml`);
+  - a seat compiler (`seat.toml`); `office.toml` ("Constitution and generations") renders the per-seat files, but
+    nothing builds images or units from it;
   - an Office-owned transcript;
   - a seat lease;
   - LOG_ONLY policy shadowing;

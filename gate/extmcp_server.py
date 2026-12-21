@@ -24,6 +24,8 @@ Config (environment):
   OFFICE_BENCH_FILE         optional bench TOML (identities, court settings); with OFFICE_GATE_KEY_FILE turns on
   OFFICE_GATE_KEY_FILE      warrants and courts (SPEC 3.7)
   OFFICE_TARGET_LISTEN      optional loopback host:port; serves the `office` target stub at http://ADDR/mcp
+  OFFICE_GENERATIONS_DIR    optional; the office channel's amendment tools (agents' votes, SPEC 3.8), read-only,
+                            without the constitution key (needs OFFICE_GATE_KEY_FILE)
 
 The reserved target `office` (court.SELF_TARGET) is the seat's own channel to the gate: warrants, cases, petition,
 appeal, docket, rule. The gate answers those itself and never passes them upstream; the answer rides the same
