@@ -177,7 +177,7 @@ Example (generic names): the principal's carte blanche for one seat's project to
 
 ```sh
 office-gate --bench /etc/office/bench.toml --key /run/office/gate.key warrant issue --as principal \
-  --grantee concierge --tool 'project.*' --note "carte blanche for project matters, at the principal's pleasure"
+  --grantee assistant --tool 'project.*' --note "carte blanche for project matters, at the principal's pleasure"
 office-gate ... warrant revoke w-... --as principal --reason "withdrawn"
 ```
 
