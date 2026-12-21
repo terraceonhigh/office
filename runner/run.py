@@ -149,6 +149,9 @@ def pdeathsig_preexec() -> Callable[[], None] | None:
     return preexec
 
 
+REPLY_MAX = 16000                     # characters of the model's reply kept in the job result
+
+
 @dataclass
 class Attempt:
     engine: str
@@ -163,10 +166,12 @@ class JobResult:
     engine: str | None = None
     detail: str = ""
     attempts: list[Attempt] = field(default_factory=list)
+    reply: str | None = None          # the model's last reply text in this job (classify.final_text), capped
 
     def as_dict(self) -> dict:
         return {"status": self.status, "exit_code": self.exit_code, "engine": self.engine, "detail": self.detail,
-                "attempts": [a.__dict__ for a in self.attempts]}
+                "attempts": [a.__dict__ for a in self.attempts],
+                **({"reply": self.reply} if self.reply is not None else {})}
 
 
 def _seat_file_tail(seat_dir: Path, rel: Path, max_bytes: int = 256 << 10) -> tuple[bytes, bool] | None:
@@ -255,6 +260,7 @@ class Runner:
         self.context_lines, self.context_max_chars = int(context_lines), int(context_max_chars)
         self.ctx_max_ops = int(ctx_max_ops)
         self.last_session: str | None = None         # claude session id seen in the last attempt's events
+        self.last_reply: str | None = None           # the model's last reply text (classify.final_text)
         self._forks: dict[str, str] = {}             # forks this job created, not yet confirmed: session -> engine
         self._forks_on_disk = False
         self.clock, self.sleep = clock, sleep
@@ -415,6 +421,9 @@ class Runner:
                                 and self.last_session not in self._forks):
                             self._forks[self.last_session] = e.key       # recorded before the launch ends
                             self._save_forks()
+                    t = C.final_text(e.harness, ev)
+                    if t is not None:
+                        self.last_reply = t[-REPLY_MAX:]
                     s = C.classify_event(e.harness, ev, self.quota_used_pct)
                     if s:
                         signals.append(s)
@@ -488,8 +497,11 @@ class Runner:
             if leftover:
                 X.write_forks(self.state_dir, [])
             self._job_deadline = time.monotonic() + self.job_max_s
+            self.last_reply = None
             try:
-                return self._job(st, prompt)
+                res = self._job(st, prompt)
+                res.reply = self.last_reply
+                return res
             finally:
                 self._job_deadline = None
                 self._forks = {}                             # the fork a job ends on is kept: its record goes

@@ -223,6 +223,24 @@ def classify_event(harness: str, event: dict, quota_used_pct: float) -> Signal |
     return s
 
 
+def final_text(harness: str, event: dict) -> str | None:
+    """The model's reply text, if this event carries one (the last one seen is the job's reply). claude: the
+    result event's `result`; codex: item.completed with item.type agent_message [A: field names from 0.179.0's
+    --json]; agy: the result event's `response`. Never classified, never trusted: it is the model's output."""
+    if not isinstance(event, dict):
+        return None
+    if harness == "claude" and event.get("type") == "result":
+        v = event.get("result")
+    elif harness == "codex" and event.get("type") == "item.completed":
+        item = event.get("item") if isinstance(event.get("item"), dict) else {}
+        v = item.get("text") if item.get("type") == "agent_message" else None
+    elif harness == "agy" and event.get("event") == "result":
+        v = (event.get("result") or {}).get("response") if isinstance(event.get("result"), dict) else None
+    else:
+        v = None
+    return v if isinstance(v, str) and v.strip() else None
+
+
 def decide(harness: str, signals: list[Signal], exit_code: int | None, stderr: str,
            quota_used_pct: float) -> Signal:
     """Final class of one finished (not hung) attempt. Soft quota signals are returned by the caller separately."""

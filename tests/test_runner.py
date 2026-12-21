@@ -1126,3 +1126,14 @@ def test_agy_event_rules(ev, want):
 def test_agy_not_signed_in_is_auth():
     s = C.decide("agy", [], 1, "Error: not signed in; run 'agy login' to sign in\n", 0.9)
     assert s.cls == C.AUTH
+
+
+@pytest.mark.parametrize("harness,ev,want", [
+    ("claude", {"type": "result", "subtype": "success", "is_error": False, "result": "done"}, "done"),
+    ("codex", {"type": "item.completed", "item": {"type": "agent_message", "text": "hi"}}, "hi"),
+    ("codex", {"type": "item.completed", "item": {"type": "command_execution", "text": "x"}}, None),
+    ("agy", AGY_OK, "ok\n"),
+    ("agy", {"event": "step_update"}, None),
+])
+def test_final_text(harness, ev, want):
+    assert C.final_text(harness, ev) == want
