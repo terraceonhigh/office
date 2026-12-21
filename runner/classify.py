@@ -84,8 +84,9 @@ EVENT_RULES = [
     ("claude", {"type": "result", "is_error": True, "result": REFUSAL_TEXT}, REFUSAL, {}),    # [A] wording
     # codex / OpenAI: content filter or a refusal item; all [A] (none observed)
     ("codex", {"type": "item.completed", "item.type": "refusal"}, REFUSAL, {}),
-    *[("codex", {"type": t, p: REFUSAL_TEXT}, REFUSAL, {})
-      for t, p in (("turn.failed", "error.message"), ("error", "message"))],
+    # turn.failed only: a non-final `error` with similar text may be recovered from, and a false refusal is a hard
+    # stop with no failover.
+    ("codex", {"type": "turn.failed", "error.message": REFUSAL_TEXT}, REFUSAL, {}),
     # --- claude stream-json -----------------------------------------------------------------------------
     ("claude", {"type": "result", "subtype": "success", "is_error": False}, OK, {}),
     ("claude", {"type": "rate_limit_event", "rate_limit_info.status": "rejected"}, QUOTA,

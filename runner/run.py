@@ -763,6 +763,10 @@ def _main(argv: list[str] | None) -> int:
         engines = load(a.config)
         if _inside(Path(a.config), Path(a.seat_dir)):
             raise ConfigError(f"{a.config} is inside the seat folder, which the seat can write; refusing")
+        if a.state_dir and _inside(Path(a.state_dir), Path(a.seat_dir)) and \
+                os.path.realpath(a.state_dir) != os.path.realpath(a.seat_dir):
+            raise ConfigError(f"--state-dir {a.state_dir} is inside the seat folder, which the seat can write; use a "
+                              f"runner-owned directory outside it (or leave it unset for the seat folder itself)")
     except ConfigError as x:
         print(json.dumps({"status": "config", "exit_code": EXIT_CONFIG, "detail": str(x)}))
         return EXIT_CONFIG

@@ -5,7 +5,7 @@ Status: spec, 21 Dec 2026. Source of scope: `docs/V1-SCOPE.md` (what we build) a
 assumed and not verified; everything else was checked against upstream source or docs on 21 Dec 2026.
 
 The tests in `tests/` encode the invariants in section 7 and the runner and keyproxy rules in sections
-9 and 10. All of them pass (549 on 21 Dec 2026). A component is done when its pytest command (section 8)
+9 and 10. All of them pass (551 on 21 Dec 2026). A component is done when its pytest command (section 8)
 passes.
 
 ## 0. What was verified
@@ -657,7 +657,7 @@ Run from the repo root as `(ulimit -c 0; ulimit -v 4000000; timeout 600 nice -n 
 ## 9. runner (engines and failover)
 
 DESIGN section 9. `python -m runner check [--config FILE]` and `python -m runner run [--config FILE]
-[--seat-dir DIR] [--liveness-s] [--attempt-max-s] [--job-max-s] [--retry-max] [--backoff-s] [--quota-used-pct] [--quota-cooldown-s]
+[--seat-dir DIR] [--state-dir DIR] [--liveness-s] [--attempt-max-s] [--job-max-s] [--retry-max] [--backoff-s] [--quota-used-pct] [--quota-cooldown-s]
 [--auth-cooldown-s] [--context-lines] [--announce-tool ...] PROMPT`. Stdlib.
 
 - **Config.** One ordered array per seat (TOML): optional `requires = [labels]`, then `[[engines]]` with
@@ -775,8 +775,9 @@ authenticate the seat.
   with the older `tools`/`permission` keys, so built-ins-off for opencode seats is unproven;
 - the grpcio dependency;
 - runner: `auth` does nothing at runtime; opencode may still use an OAuth in its own auth store;
-- runner: a SIGKILLed runner takes the harness with it (`PR_SET_PDEATHSIG`, Linux only), but not the harness's own
-  children: an office.bash command already running when the runner dies can outlast it, and the next job;
+- runner: a SIGKILLed runner takes the harness with it (`PR_SET_PDEATHSIG`, Linux only), but only the process
+  office-launch execs: npm codex on a Node without `process.execve` (v20) spawns its native binary, which survives;
+  nor the harness's own children: an office.bash command already running when the runner dies can outlast it, and the next job;
 - runner: the harness-error-line shape that gates broad stderr auth words is assumed [A]; a harness that prints a
   login failure on stderr in another shape, with no event, is classed task (stop and report), not auth;
 - runner: by default `runner-state.json`, `.runner.lock` and `runner-forks.json` are in the seat folder, so the seat

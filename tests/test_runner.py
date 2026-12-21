@@ -951,3 +951,15 @@ def test_connection_refused_is_still_a_retry_not_a_refusal():
     s = C.classify_event("codex", {"type": "turn.failed", "error": {"message": "connect ECONNREFUSED: connection "
                                                                                 "refused"}}, 90)
     assert s.cls == C.RETRY
+
+
+def test_non_final_refusal_like_error_then_success_is_ok():
+    e = C.classify_event("codex", {"type": "error", "message": "retrying: content policy check timed out"}, 90)
+    done = C.classify_event("codex", {"type": "turn.completed"}, 90)
+    assert C.decide("codex", [s for s in (e, done) if s], 0, "", 90).cls == C.OK
+
+
+def test_explicit_state_dir_inside_the_seat_is_refused(rig, capsys):
+    for sd, want in ((rig.seat / "rs", EXIT_CONFIG), (rig.seat, EXIT_OK)):
+        assert main(["check", "--config", str(_cfg(rig)), "--seat-dir", str(rig.seat),
+                     "--state-dir", str(sd)]) == want
