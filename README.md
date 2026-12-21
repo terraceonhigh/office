@@ -765,7 +765,10 @@ with `HOME=/seat/home/<name>`.
   only route to anything that spends or leaves the container.
 - Checked live 21 Dec 2026 (agy 1.6.1, a real Gemini Neon turn in a seat): asked to run `ls /` with its own command
   tool, agy refused it ("Matches user-configured deny rule"), a native `read_file` was refused the same way, and the
-  Office `bash` tool ran. agy creates `config/projects/` and its token files itself, so every jail directory is
+  Office `bash` tool ran. A second probe: `read_file` and `write_file` refused by the deny rules, `list_dir` and
+  `grep_search` not exposed, and **`search_web` ran** (Google-side search, outside the egress allow-list and not
+  gate-audited; no permission rule for it was found). Not probed: `schedule`, subagents, remote agents, browser tools.
+  agy creates `config/projects/` and its token files itself, so every jail directory is
   sticky 1777.
 - Events: `--output-format stream-json` lines keyed by `event` (`init`, `step_update`, `result{status, error}`);
   classifier rules in `runner/classify.py` (SUCCESS and an invalid-model ERROR observed; quota, auth-expiry and refusal
