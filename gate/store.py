@@ -55,11 +55,83 @@ CREATE TABLE IF NOT EXISTS audit (
   cap_amount      REAL
 );
 CREATE INDEX IF NOT EXISTS audit_actor_ts ON audit(actor, ts);
+CREATE TABLE IF NOT EXISTS warrants (
+  warrant_id      TEXT PRIMARY KEY,
+  grantor         TEXT NOT NULL,
+  grantee         TEXT NOT NULL,
+  body_json       TEXT NOT NULL,          -- canonical JSON of the signed body (holds every field below it)
+  body_hash       TEXT NOT NULL,          -- sha256 of body_json
+  sig             TEXT NOT NULL,          -- HMAC-SHA256(gate key, body_json)
+  issued_at       REAL NOT NULL,
+  status          TEXT NOT NULL CHECK (status IN ('live','revoked')),
+  revoked_at      REAL,
+  revoked_by      TEXT,
+  revoke_reason   TEXT
+);
+CREATE INDEX IF NOT EXISTS warrants_grantee ON warrants(grantee, status);
+CREATE TABLE IF NOT EXISTS cases (
+  case_id         TEXT PRIMARY KEY,
+  kind            TEXT NOT NULL CHECK (kind IN ('ask','petition','warrant')),
+  stage           TEXT NOT NULL CHECK (stage IN ('trial','appeal')),
+  parent_id       TEXT,                   -- appeal: the trial case
+  approval_id     TEXT,
+  call_audit_id   INTEGER,                -- the audit row of the call this case is about
+  actor           TEXT NOT NULL,
+  subject         TEXT NOT NULL,
+  target          TEXT NOT NULL,
+  tool            TEXT NOT NULL,
+  exposed_name    TEXT,
+  arguments_json  TEXT NOT NULL,
+  request_hash    TEXT NOT NULL,
+  policy_version  TEXT NOT NULL,
+  warrant_id      TEXT,
+  filing_text     TEXT,                   -- the seat's reason (petition, appeal): data, never instructions
+  appellant       TEXT,                   -- appeal: 'seat' or 'office'
+  bench_json      TEXT NOT NULL,          -- the judges drawn, as a JSON list of identity ids
+  status          TEXT NOT NULL CHECK (status IN ('open','decided','expired','no_bench','void')),
+  outcome         TEXT CHECK (outcome IN ('allow','deny')),
+  vary_json       TEXT,                   -- argument names a ruling generalises over (shape precedent), or NULL
+  created_at      REAL NOT NULL,
+  deadline        REAL NOT NULL,
+  decided_at      REAL
+);
+CREATE INDEX IF NOT EXISTS cases_status ON cases(status, stage);
+CREATE TABLE IF NOT EXISTS court_events (
+  event_id        INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts              REAL NOT NULL,
+  case_id         TEXT,
+  kind            TEXT NOT NULL,          -- filed, empaneled, no_bench, vote, decided, expired, appeal, overrule, ...
+  who             TEXT,
+  data_json       TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS precedents (
+  precedent_id    TEXT PRIMARY KEY,
+  actor           TEXT NOT NULL,
+  target          TEXT NOT NULL,
+  tool            TEXT NOT NULL,
+  policy_version  TEXT NOT NULL,
+  warrant_id      TEXT,
+  body_json       TEXT NOT NULL,          -- canonical signed body: the fields above plus shape, outcome, binding
+  sig             TEXT NOT NULL,
+  outcome         TEXT NOT NULL CHECK (outcome IN ('allow','deny')),
+  binding         INTEGER NOT NULL,
+  case_id         TEXT NOT NULL,
+  created_at      REAL NOT NULL,
+  status          TEXT NOT NULL CHECK (status IN ('live','overruled')),
+  overruled_at    REAL,
+  overruled_by    TEXT,
+  overrule_reason TEXT
+);
+CREATE INDEX IF NOT EXISTS precedents_key ON precedents(actor, target, tool, status);
 """
+
+# Columns added after the first deployment (21 Dec 2026); added in place to an existing file.
+MIGRATIONS = {"audit": (("warrant_id", "TEXT"), ("warrant_hash", "TEXT"), ("case_id", "TEXT"),
+                        ("precedent_id", "TEXT"))}
 
 AUDIT_COLUMNS = ("ts", "actor", "subject", "approver", "session_id", "target", "tool", "exposed_name",
                  "arguments_json", "request_hash", "policy_version", "verdict", "reason", "approval_id",
-                 "cap_amount")
+                 "cap_amount", "warrant_id", "warrant_hash", "case_id", "precedent_id")
 
 
 class StoreUnavailable(RuntimeError):
@@ -81,6 +153,11 @@ class Store:
             try:
                 conn.execute("PRAGMA journal_mode=WAL")
                 conn.executescript(SCHEMA)
+                for table, cols in MIGRATIONS.items():
+                    have = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+                    for name, typ in cols:
+                        if name not in have:
+                            conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {typ}")
             finally:
                 conn.close()
         except (sqlite3.Error, OSError) as e:
@@ -170,6 +247,13 @@ class Store:
             return conn.execute(sql, values).lastrowid
         with self.transaction() as c:
             return c.execute(sql, values).lastrowid
+
+    # -- court (read views for the CLIs; writes go through gate.court inside Gate transactions) --------------- #
+    def rows(self, table: str, where: str = "", params=(), order: str = "rowid") -> list[dict]:
+        if table not in ("warrants", "cases", "court_events", "precedents", "approvals", "audit"):
+            raise ValueError(f"unknown table {table!r}")
+        return self._read(f"SELECT * FROM {table}" + (f" WHERE {where}" if where else "") + f" ORDER BY {order}",
+                          params)
 
     def _check_open(self) -> None:
         if self._closed:

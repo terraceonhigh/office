@@ -17,6 +17,7 @@ import uuid
 from dataclasses import dataclass
 from typing import Callable
 
+from . import court
 from .policy import is_number, is_scalar
 
 log = logging.getLogger("gate")
@@ -50,6 +51,7 @@ class Decision:
     policy_version: str | None
     approval_id: str | None = None
     audit_id: int | None = None
+    case_id: str | None = None
 
     @property
     def allowed(self) -> bool:
@@ -172,11 +174,12 @@ def check_arguments(rule, arguments: dict) -> str | None:
 # ---- the gate ------------------------------------------------------------------------------------------------------ #
 class Gate:
     def __init__(self, policies, store, *, clock: Callable[[], float] = time.time,
-                 notify: Callable[[dict], None] | None = None):
+                 notify: Callable[[dict], None] | None = None, bench=None):
         self.policies = policies
         self.store = store
         self.clock = clock
         self.notify = notify
+        self.bench = bench          # gate.bench.FileBench / StaticBench, or None: no warrants, no courts
 
     # -- decide ------------------------------------------------------------------------------------------------- #
     def decide(self, req: CallRequest) -> Decision:
@@ -210,8 +213,11 @@ class Gate:
         if not isinstance(req.target, str) or not isinstance(req.tool, str):
             raise _Deny("bad target or tool")
         rule = policy.tool(req.target, req.tool)
-        if rule is None or rule.mode == "deny":
+        if rule is None or (rule.mode == "deny" and not rule.appealable):
             raise _Deny("tool not allowed")
+        bench = key = None
+        if self.bench is not None and rule.mode in ("gate", "deny"):
+            bench, key = self.bench.bench(), self.bench.key()   # unreadable: raises, so fail closed (deny)
         args = req.arguments
         if not isinstance(args, dict):
             raise _Deny("bad arguments")
@@ -237,8 +243,10 @@ class Gate:
         args_json = canonical_json(args).decode()
 
         new_pending = None
+        new_case = None
         with self.store.transaction() as conn:
             verdict, reason, approval_id, approver = None, None, None, None
+            auth = {"warrant_id": None, "warrant_hash": None, "case_id": None, "precedent_id": None}
             # invariant 5: any policy change voids this seat's open approvals, whatever the tool's mode
             conn.execute(
                 "UPDATE approvals SET status = 'void', reason = 'policy changed' WHERE actor = ? "
@@ -265,6 +273,11 @@ class Gate:
                     break
             if verdict is None and rule.mode == "allow":
                 verdict, reason = "allow", "allowed by policy"
+            elif verdict is None and bench is not None:
+                verdict, reason, approval_id, approver, new_pending, new_case = self._court_path(
+                    conn, now, bench, key, policy, rule, req, actor, subject, h, v_, args, args_json, auth)
+            elif verdict is None and rule.mode == "deny":     # appealable, but no bench: no court to petition
+                verdict, reason = "deny", "tool not allowed"
             elif verdict is None:  # gate mode
                 row = conn.execute(
                     "SELECT * FROM approvals WHERE request_hash = ? AND policy_version = ? "
@@ -300,20 +313,116 @@ class Gate:
                     verdict, reason = "pending", "approval pending"
             if verdict != "pending":
                 new_pending = None
+            if auth["warrant_id"] and verdict == "allow":
+                subject = auth.pop("grantor")              # on whose authority: the warrant's grantor
+            auth.pop("grantor", None)
             audit_row = self._audit_row(req, now, actor, subject, approver, args_json, h, v_, verdict, reason,
-                                        approval_id, cap_amount if verdict == "allow" else None)
+                                        approval_id, cap_amount if verdict == "allow" else None, auth)
             audit_id = self.store.append_audit(audit_row, conn=conn)
+            if new_case is not None:
+                conn.execute("UPDATE cases SET call_audit_id = ? WHERE case_id = ?", (audit_id, new_case))
             view = self.store.approval(new_pending, conn=conn) if new_pending else None
+            case_view = court.case_row(conn, new_case) if new_case else None
 
         _emit(audit_row, audit_id)
         if view is not None:
             self._notify(view)
-        return Decision(verdict, reason, h, v_, approval_id, audit_id)
+        if case_view is not None:
+            self._notify({"kind": "case", **case_view, "notice": court.DATA_NOTICE})
+        return Decision(verdict, reason, h, v_, approval_id, audit_id, auth.get("case_id"))
+
+    def _court_path(self, conn, now, bench, key, policy, rule, req, actor, subject, h, v_, args, args_json, auth):
+        """Ask-list and appealable deny-list calls when a bench is configured (SPEC 3.7). Returns
+        (verdict, reason, approval_id, approver, new_pending_id, new_case_id)."""
+        court.sweep(conn, now)
+        conn.execute("UPDATE approvals SET status = 'void', reason = 'policy changed' WHERE actor = ? "
+                     "AND status IN ('pending','approved') AND policy_version != ?", (actor, v_))
+        # 1. one-time leave (a human approval, or a court's leave) for exactly this request: consume it
+        row = conn.execute("SELECT * FROM approvals WHERE request_hash = ? AND policy_version = ? "
+                           "AND status IN ('pending','approved')", (h, v_)).fetchone()
+        if row is not None and row["status"] == "approved":
+            if row["expires_at"] <= now:
+                conn.execute("UPDATE approvals SET status='expired' WHERE approval_id=? AND status='approved'",
+                             (row["approval_id"],))
+                row = None
+            else:
+                cur = conn.execute("UPDATE approvals SET status='consumed', consumed_at=? WHERE approval_id=? "
+                                   "AND status='approved'", (now, row["approval_id"]))
+                if cur.rowcount != 1:
+                    return "deny", "approval already used", row["approval_id"], None, None, None
+                c = conn.execute("SELECT case_id FROM cases WHERE request_hash=? AND policy_version=? AND "
+                                 "outcome='allow' ORDER BY decided_at DESC LIMIT 1", (h, v_)).fetchone()
+                auth["case_id"] = c["case_id"] if c else None
+                return "allow", "approved", row["approval_id"], row["approver"], None, None
+        # 2. warrants: ask-list only (subset rule: a warrant never reaches allow or deny entries)
+        ws = court.live_warrants(conn, now, key, actor, v_)
+        by_id = {w["warrant_id"]: w for w in ws}
+        ambiguous = None
+        if rule.mode == "gate":
+            for w in ws:
+                r = court.scope_eval(w["scope"], req.target, req.tool, args)
+                if r == "in" and court.warrant_cap_ok(conn, now, w):
+                    auth.update(warrant_id=w["warrant_id"], warrant_hash=w["body_hash"], grantor=w["grantor"])
+                    if row is not None:            # an open request this warrant now settles
+                        conn.execute("UPDATE approvals SET status='void', reason=? WHERE approval_id=? AND "
+                                     "status='pending'", (f"settled by warrant {w['warrant_id']}", row["approval_id"]))
+                        conn.execute("UPDATE cases SET status='void', decided_at=? WHERE approval_id=? AND "
+                                     "status='open'", (now, row["approval_id"]))
+                    return "allow", f"warrant {w['warrant_id']}", None, w["grantor"], None, None
+                if r == "ambiguous" and ambiguous is None:
+                    ambiguous = w
+        # 3. precedent for this call's shape
+        p = court.find_precedent(conn, key, actor, req.target, req.tool, v_, args, by_id)
+        if p is not None:
+            auth.update(precedent_id=p["precedent_id"], case_id=p["case_id"])
+            if p["outcome"] == "allow":
+                return "allow", f"precedent {p['precedent_id']}", None, p["created_by"], None, None
+            return "deny", f"precedent {p['precedent_id']}: refused", None, None, None, None
+        # 4. this exact request is on appeal, or was refused by a court: no second trial, no re-roll of the judge
+        c = conn.execute("SELECT case_id FROM cases WHERE request_hash=? AND policy_version=? AND stage='appeal' "
+                         "AND status='open' ORDER BY created_at DESC LIMIT 1", (h, v_)).fetchone()
+        if c is not None:
+            auth["case_id"] = c["case_id"]
+            return "pending", f"on appeal (case {c['case_id']})", None, None, None, None
+        c = conn.execute("SELECT case_id FROM cases WHERE request_hash=? AND policy_version=? AND status='decided' "
+                         "AND outcome='deny' ORDER BY decided_at DESC LIMIT 1", (h, v_)).fetchone()
+        if c is not None:
+            auth["case_id"] = c["case_id"]
+            return "deny", f"refused by court case {c['case_id']} (appeal: office appeal {c['case_id']})", \
+                None, None, None, None
+        if rule.mode == "deny":
+            return "deny", "deny entry (appealable): petition with office petition <call_id> --text REASON", \
+                None, None, None, None
+        # 5. ask: an open request stays pending; otherwise open one and refer it to the trial court
+        if row is not None and row["expires_at"] > now:
+            c = conn.execute("SELECT case_id FROM cases WHERE approval_id=? ORDER BY created_at DESC LIMIT 1",
+                             (row["approval_id"],)).fetchone()
+            auth["case_id"] = c["case_id"] if c else None
+            return "pending", "approval pending", row["approval_id"], None, None, None
+        if row is not None:
+            conn.execute("UPDATE approvals SET status='expired' WHERE approval_id=? AND status='pending'",
+                         (row["approval_id"],))
+        approval_id = uuid.uuid4().hex
+        expires = now + float(policy.pending_ttl_s)
+        conn.execute(
+            "INSERT INTO approvals (approval_id, request_hash, policy_version, actor, subject, target, tool, "
+            "exposed_name, arguments_json, status, created_at, expires_at) VALUES (?,?,?,?,?,?,?,?,?, 'pending', ?, ?)",
+            (approval_id, h, v_, actor, subject, req.target, req.tool, req.exposed_name, args_json, now, expires))
+        kind = "warrant" if ambiguous else "ask"
+        judge = court.draw_trial_judge(bench, kind, actor, req.target)
+        src = {"actor": actor, "subject": subject, "target": req.target, "tool": req.tool,
+               "exposed_name": req.exposed_name, "arguments_json": args_json, "request_hash": h, "policy_version": v_}
+        case = court.open_case(conn, now, bench, kind=kind, stage="trial", src=src,
+                               deadline=min(expires, now + bench.court["trial_ttl_s"]), approval_id=approval_id,
+                               warrant_id=ambiguous["warrant_id"] if ambiguous else None,
+                               judges=[judge] if judge else None)
+        auth["case_id"] = case["case_id"]
+        return "pending", "approval pending (referred to the court)", approval_id, None, approval_id, case["case_id"]
 
     @staticmethod
     def _audit_row(req, now, actor, subject, approver, args_json, h, version, verdict, reason, approval_id,
-                   cap_amount) -> dict:
-        return {"ts": now, "actor": actor, "subject": subject, "approver": approver,
+                   cap_amount, auth=None) -> dict:
+        return {**(auth or {}), "ts": now, "actor": actor, "subject": subject, "approver": approver,
                 "session_id": req.session_id if isinstance(req.session_id, str) else None,
                 "target": req.target if isinstance(req.target, str) else None,
                 "tool": req.tool if isinstance(req.tool, str) else None,
@@ -394,6 +503,7 @@ class Gate:
             if policy.version != row["policy_version"]:
                 raise ValueError("seat policy changed since the request; it will be re-requested")
             ttl = float(ttl_s if ttl_s is not None else policy.approval_ttl_s)
+            self._close_case_by_approval(conn, now, row, approver, "leave")
             cur = conn.execute(
                 "UPDATE approvals SET status = 'approved', approver = ?, decided_at = ?, expires_at = ? "
                 "WHERE approval_id = ? AND status = 'pending'", (approver.strip(), now, now + ttl, approval_id))
@@ -413,6 +523,7 @@ class Gate:
                 raise ValueError(f"approval is {row['status']}, cannot reject")
             if _same_id(approver, row["actor"]):
                 raise ValueError("a seat cannot decide its own request")
+            self._close_case_by_approval(conn, now, row, approver, "deny")
             cur = conn.execute(
                 "UPDATE approvals SET status = 'rejected', approver = ?, decided_at = ?, reason = ? "
                 "WHERE approval_id = ? AND status IN ('pending','approved')",
@@ -420,6 +531,163 @@ class Gate:
             if cur.rowcount != 1:
                 raise ValueError("approval changed concurrently")
             return self.store.approval(approval_id, conn=conn)
+
+
+    # -- courts and warrants (SPEC 3.7): every write in one gate transaction ------------------------------------- #
+    def _close_case_by_approval(self, conn, now, approval, approver, verb) -> None:
+        """office-gate approve/reject on a request the court holds: only its trial judge or the sovereign."""
+        if self.bench is None:
+            return
+        case = conn.execute("SELECT * FROM cases WHERE approval_id = ? AND status IN ('open','no_bench','expired') "
+                            "ORDER BY created_at DESC LIMIT 1", (approval["approval_id"],)).fetchone()
+        if case is None:
+            return
+        bench = self.bench.bench()
+        who = bench.get(approver)
+        on_bench = who is not None and _same_id(who.id, (json.loads(case["bench_json"]) or [""])[0]) \
+            and case["status"] == "open"
+        if who is None or not (who.principal or on_bench):
+            raise ValueError("the court holds this request: only its trial judge or a principal can decide it")
+        court.event(conn, now, case["case_id"], "vote" if on_bench and not who.principal else "sovereign", who.id,
+                    {"verb": verb, "outcome": None, "vary": [], "reason": "via office-gate approve/reject",
+                     "stage": case["stage"]})
+        conn.execute("UPDATE cases SET status='decided', outcome=?, decided_at=? WHERE case_id=?",
+                     ("allow" if verb == "leave" else "deny", now, case["case_id"]))
+        court.event(conn, now, case["case_id"], "decided", who.id, {"verb": verb, "outcome": None,
+                                                                     "precedent_id": None, "vary": []})
+
+    def _court(self):
+        if self.bench is None:
+            raise ValueError("no bench is configured (OFFICE_BENCH_FILE, OFFICE_GATE_KEY_FILE)")
+        return self.bench.bench(), self.bench.key(), float(self.clock())
+
+    def issue_warrant(self, grantor, grantee, scope, **kw) -> dict:
+        bench, key, now = self._court()
+        with self.store.transaction() as conn:
+            return court.issue_warrant(conn, now, key, bench, self.policies, grantor=grantor, grantee=grantee,
+                                       scope=scope, **kw)
+
+    def revoke_warrant(self, warrant_id, by, reason="") -> dict:
+        bench, _, now = self._court()
+        with self.store.transaction() as conn:
+            return court.revoke_warrant(conn, now, bench, warrant_id, by, reason)
+
+    def warrants(self, grantee=None, live_only=False) -> list[dict]:
+        """Rows with their verified bodies; 'verified' is False for a row whose signature fails."""
+        bench, key, now = self._court()
+        out = []
+        for r in self.store.rows("warrants", "grantee = ?" if grantee else "", (grantee,) if grantee else (),
+                                 "issued_at"):
+            body = json.loads(r["body_json"])
+            ok = court.verify(key, r["body_json"], r["sig"])
+            pol = self.policies.get(r["grantee"])
+            live = ok and r["status"] == "live" and pol is not None and pol.version == body["policy_version"] \
+                and (body["expires_at"] is None or now < body["expires_at"])
+            if live_only and not live:
+                continue
+            out.append({**body, "status": r["status"], "verified": ok, "live": live, "body_hash": r["body_hash"],
+                        "revoked_at": r["revoked_at"], "revoked_by": r["revoked_by"]})
+        return out
+
+    def rule(self, case_id, judge, verb, outcome=None, vary=None, reason="", *, via="cli") -> dict:
+        bench, key, now = self._court()
+        with self.store.transaction() as conn:
+            return court.rule(conn, now, key, bench, self.policies, case_id, judge, verb, outcome, vary, reason,
+                              via=via)
+
+    def appeal(self, case_id, party, text="") -> dict:
+        bench, _, now = self._court()
+        with self.store.transaction() as conn:
+            out = court.appeal(conn, now, bench, self.policies, case_id, party=party, text=text)
+        self._notify({"kind": "case", **out, "notice": court.DATA_NOTICE})
+        return out
+
+    def petition(self, call_id, actor, text) -> dict:
+        bench, _, now = self._court()
+        if not isinstance(call_id, int) or isinstance(call_id, bool):
+            raise ValueError("call_id must be an integer (the call_id from the refusal)")
+        with self.store.transaction() as conn:
+            out = court.petition(conn, now, bench, self.policies, call_id, actor, text, None)
+        self._notify({"kind": "case", **out, "notice": court.DATA_NOTICE})
+        return out
+
+    def sovereign(self, case_id, by, verb, outcome=None, vary=None, reason="") -> dict:
+        bench, key, now = self._court()
+        with self.store.transaction() as conn:
+            return court.sovereign(conn, now, key, bench, self.policies, case_id, by, verb, outcome, vary, reason)
+
+    def overrule(self, precedent_id, by, reason="") -> dict:
+        bench, _, now = self._court()
+        with self.store.transaction() as conn:
+            return court.overrule_precedent(conn, now, bench, precedent_id, by, reason)
+
+    def case(self, case_id) -> dict | None:
+        self._court()
+        with self.store.transaction() as conn:
+            c = court.case_row(conn, case_id)
+            return court.docket_view(conn, c, self.policies) if c else None
+
+    def docket(self, judge=None, status="open") -> list[dict]:
+        bench, _, now = self._court()
+        with self.store.transaction() as conn:
+            court.sweep(conn, now)
+            rows = conn.execute("SELECT * FROM cases" + (" WHERE status = ?" if status else "") +
+                                " ORDER BY created_at", (status,) if status else ()).fetchall()
+            out = []
+            for r in rows:
+                if judge is not None:
+                    if not any(_same_id(judge, j) for j in json.loads(r["bench_json"])):
+                        continue
+                    if any(_same_id(judge, v["who"]) for v in court.votes(conn, r["case_id"])):
+                        continue
+                out.append(court.docket_view(conn, dict(r), self.policies))
+            return out
+
+    # -- the seat's own channel: target "office", answered by the gate itself, never forwarded ------------------- #
+    SELF_TOOLS = ("warrants", "cases", "petition", "appeal", "docket", "rule")
+
+    def selfservice(self, actor, tool, arguments) -> dict:
+        """{ok: true, result} or {ok: false, error}. The actor is the gateway's jwt.sub, never an argument."""
+        try:
+            if not isinstance(actor, str) or not actor:
+                raise ValueError("no actor")
+            pol = self.policies.get(actor)
+            if pol is None or pol.seat != actor:
+                raise ValueError("no policy")
+            if tool not in self.SELF_TOOLS:
+                raise ValueError(f"unknown office tool {tool!r}; one of {list(self.SELF_TOOLS)}")
+            a = arguments if isinstance(arguments, dict) else {}
+            allowed = {"warrants": set(), "cases": set(), "docket": set(), "petition": {"call_id", "text"},
+                       "appeal": {"case_id", "text"}, "rule": {"case_id", "verb", "outcome", "vary", "reason"}}[tool]
+            if set(a) - allowed:
+                raise ValueError(f"unexpected arguments {sorted(set(a) - allowed)}")
+            if tool == "warrants":
+                res = [{k: w[k] for k in ("warrant_id", "grantor", "scope", "caps", "not_before", "expires_at",
+                                          "revocable", "issued_at", "note", "body_hash")}
+                       for w in self.warrants(grantee=actor, live_only=True)]
+            elif tool == "cases":
+                self._court()
+                res = [{k: r[k] for k in ("case_id", "kind", "stage", "parent_id", "status", "outcome", "tool",
+                                          "target", "call_audit_id", "created_at", "deadline")}
+                       for r in self.store.rows("cases", "actor = ?", (actor,), "created_at")]
+            elif tool == "docket":
+                res = self.docket(judge=actor)
+            elif tool == "petition":
+                res = self.petition(a.get("call_id"), actor, a.get("text"))
+                res = {"case_id": res["case_id"], "status": res["status"]}
+            elif tool == "appeal":
+                res = self.appeal(str(a.get("case_id")), actor, a.get("text"))
+                res = {"case_id": res["case_id"], "status": res["status"]}
+            else:
+                res = self.rule(str(a.get("case_id")), actor, a.get("verb"), a.get("outcome"), a.get("vary"),
+                                a.get("reason", ""), via="seat")
+                res = {"case_id": res["case_id"], "status": res["status"], "outcome": res["outcome"]}
+            return {"ok": True, "result": res}
+        except ValueError as e:
+            return {"ok": False, "error": str(e)}
+        except Exception as e:  # noqa: BLE001 - fail closed, say only the class
+            log.warning("office self-service fail-closed: %r", e)
+            return {"ok": False, "error": f"fail-closed: {type(e).__name__}"}
 
 
 def _same_id(a: str, b: str) -> bool:

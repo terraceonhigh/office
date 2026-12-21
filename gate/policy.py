@@ -19,10 +19,11 @@ log = logging.getLogger("gate.policy")
 
 SEAT_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
 MODES = ("allow", "gate", "deny")
+MODE_ALIASES = {"ask": "gate"}                    # allow / ask / deny lists: "ask" is the gate's "gate" mode
 TYPES = ("string", "number", "integer", "boolean")
 
 _TOP_KEYS = {"seat", "sponsor", "approval_ttl_s", "pending_ttl_s", "tools", "caps"}
-_TOOL_KEYS = {"target", "name", "mode", "args", "strict_args"}
+_TOOL_KEYS = {"target", "name", "mode", "args", "strict_args", "appealable"}
 _ARG_KEYS = {"allow", "allow_pattern", "type", "min", "max", "max_len", "required"}
 _CAP_KEYS = {"name", "tools", "sum_arg", "count_max", "max", "window_s"}
 
@@ -64,6 +65,7 @@ class ToolRule:
     mode: str
     args: dict = field(default_factory=dict)       # name -> ArgRule
     strict_args: bool = False
+    appealable: bool = False                       # deny only: a seat may petition the court; default absolute
 
 
 @dataclass(frozen=True)
@@ -150,6 +152,7 @@ def _tool_rule(i: int, d: Any) -> ToolRule:
     target = _str(_req(d, "target", where), f"{where}.target")
     name = _str(_req(d, "name", where), f"{where}.name")
     mode = _req(d, "mode", where)
+    mode = MODE_ALIASES.get(mode, mode) if isinstance(mode, str) else mode
     if mode not in MODES:
         raise PolicyError(f"{where}.mode: must be one of {MODES}")
     args_in = d.get("args", {})
@@ -162,7 +165,12 @@ def _tool_rule(i: int, d: Any) -> ToolRule:
     strict = d.get("strict_args", False)
     if not isinstance(strict, bool):
         raise PolicyError(f"{where}.strict_args: must be a boolean")
-    return ToolRule(target=target, name=name, mode=mode, args=args, strict_args=strict)
+    appealable = d.get("appealable", False)
+    if not isinstance(appealable, bool):
+        raise PolicyError(f"{where}.appealable: must be a boolean")
+    if appealable and mode != "deny":
+        raise PolicyError(f"{where}.appealable: only a deny entry can be appealable")
+    return ToolRule(target=target, name=name, mode=mode, args=args, strict_args=strict, appealable=appealable)
 
 
 def _cap(i: int, d: Any) -> Cap:
