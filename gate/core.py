@@ -334,7 +334,7 @@ class Gate:
     def _court_path(self, conn, now, bench, key, policy, rule, req, actor, subject, h, v_, args, args_json, auth):
         """Ask-list and appealable deny-list calls when a bench is configured (SPEC 3.7). Returns
         (verdict, reason, approval_id, approver, new_pending_id, new_case_id)."""
-        court.sweep(conn, now)
+        court.sweep(conn, now, bench, self.policies)
         conn.execute("UPDATE approvals SET status = 'void', reason = 'policy changed' WHERE actor = ? "
                      "AND status IN ('pending','approved') AND policy_version != ?", (actor, v_))
         # 1. one-time leave (a human approval, or a court's leave) for exactly this request: consume it
@@ -409,13 +409,11 @@ class Gate:
             "exposed_name, arguments_json, status, created_at, expires_at) VALUES (?,?,?,?,?,?,?,?,?, 'pending', ?, ?)",
             (approval_id, h, v_, actor, subject, req.target, req.tool, req.exposed_name, args_json, now, expires))
         kind = "warrant" if ambiguous else "ask"
-        judge = court.draw_trial_judge(bench, kind, actor, req.target)
         src = {"actor": actor, "subject": subject, "target": req.target, "tool": req.tool,
                "exposed_name": req.exposed_name, "arguments_json": args_json, "request_hash": h, "policy_version": v_}
-        case = court.open_case(conn, now, bench, kind=kind, stage="trial", src=src,
-                               deadline=min(expires, now + bench.court["trial_ttl_s"]), approval_id=approval_id,
-                               warrant_id=ambiguous["warrant_id"] if ambiguous else None,
-                               judges=[judge] if judge else None)
+        case = court.open_case(conn, now, bench, self.policies, kind=kind, stage="trial", src=src,
+                               deadline=expires, approval_id=approval_id,
+                               warrant_id=ambiguous["warrant_id"] if ambiguous else None)
         auth["case_id"] = case["case_id"]
         return "pending", "approval pending (referred to the court)", approval_id, None, approval_id, case["case_id"]
 
@@ -621,6 +619,16 @@ class Gate:
         with self.store.transaction() as conn:
             return court.overrule_precedent(conn, now, bench, precedent_id, by, reason)
 
+    def stats(self) -> dict:
+        bench, _, _ = self._court()
+        with self.store.transaction() as conn:
+            return court.stats(conn, bench)
+
+    def export_precedent(self, min_count=3) -> list[dict]:
+        self._court()
+        with self.store.transaction() as conn:
+            return court.export(conn, self.policies, min_count)
+
     def case(self, case_id) -> dict | None:
         self._court()
         with self.store.transaction() as conn:
@@ -630,15 +638,17 @@ class Gate:
     def docket(self, judge=None, status="open") -> list[dict]:
         bench, _, now = self._court()
         with self.store.transaction() as conn:
-            court.sweep(conn, now)
+            court.sweep(conn, now, bench, self.policies)
             rows = conn.execute("SELECT * FROM cases" + (" WHERE status = ?" if status else "") +
                                 " ORDER BY created_at", (status,) if status else ()).fetchall()
             out = []
             for r in rows:
                 if judge is not None:
-                    if not any(_same_id(judge, j) for j in json.loads(r["bench_json"])):
+                    seats = json.loads(r["bench_json"]) + json.loads(r["clerks_json"] or "[]")
+                    if not any(_same_id(judge, j) for j in seats):
                         continue
-                    if any(_same_id(judge, v["who"]) for v in court.votes(conn, r["case_id"])):
+                    if any(_same_id(judge, v["who"]) for v in
+                           court.votes(conn, r["case_id"]) + court.opinions(conn, r["case_id"])):
                         continue
                 out.append(court.docket_view(conn, dict(r), self.policies))
             return out

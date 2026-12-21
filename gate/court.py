@@ -334,53 +334,72 @@ def overrule_precedent(conn, now, bench: Bench, precedent_id, by, reason="") -> 
 
 
 # ---- cases ------------------------------------------------------------------------------------------------------ #
-def _eligible(bench: Bench, target, exclude_ids, exclude_lineages, human_only=False) -> list:
-    ex = {norm_id(x) for x in exclude_ids if x}
-    return [j for j in bench.justices(target)
-            if norm_id(j.id) not in ex and j.lineage not in exclude_lineages and (j.human or not human_only)]
-
-
-def draw_trial_judge(bench: Bench, kind, actor, target):
-    human = kind == "petition" and bench.court["petition_judge_human"]
-    pool = _eligible(bench, target, [actor], {bench.lineage_of(actor)}, human_only=human)
-    return secrets.choice(pool) if pool else None
-
-
-def draw_panel(bench: Bench, kind, actor, target, trial_bench) -> list | None:
+def draw_bench(bench: Bench, policies, *, kind, stage, src, exclude=(), tier=None) -> dict:
+    """Binding judges and advisory clerks for a case (SPEC 3.7):
+    - delegation of authority: the call's class names the tier that may rule (trial or appeal); binding judges hold
+      at least that tier (when tiers are configured);
+    - binding votes need a human, unless the class sets agents_bind (earned autonomy; never on a petition's
+      human-only benches); agent justices otherwise sit as clerks: an opinion and an advisory vote;
+    - segregation of duties: never the requester, its lineage, the call's subject, the seat's sponsor, anyone the
+      bench lists as conflicted for that seat, or anyone in `exclude` (the trial bench, on appeal) or their lineage.
+    """
     c = bench.court
-    n = c["panel_size"]
-    human_only = kind == "petition" and c["overturn_deny_human_only"]
-    trial_lineages = {bench.get(j).lineage for j in trial_bench if bench.get(j)}
-    pool = _eligible(bench, target, [actor, *trial_bench], {bench.lineage_of(actor)} | trial_lineages,
-                     human_only=human_only)
-    if len(pool) < n:
-        return None
+    cls = bench.classify(src["target"], src["tool"], json.loads(src["arguments_json"]))
+    tier = tier or cls["trial_tier" if stage == "trial" else "appeal_tier"]
+    need = bench.rank(tier) if tier else -1
+    actor = src["actor"]
+    pol = policies.get(actor)
+    ex = {norm_id(x) for x in (actor, src.get("subject"), pol.sponsor if pol else None, *exclude) if x}
+    ex |= bench.conflicts.get(norm_id(actor), set())
+    lineages = {bench.lineage_of(actor)} | {bench.get(x).lineage for x in exclude if bench.get(x)}
+    pool = [j for j in bench.justices(src["target"]) if norm_id(j.id) not in ex and j.lineage not in lineages]
+    human_only = kind == "petition" and c["petition_judge_human" if stage == "trial" else "overturn_deny_human_only"]
+    agents_bind = cls["agents_bind"] and not human_only
+    binding = [j for j in pool if (j.human or agents_bind) and (need < 0 or bench.rank(j.tier) >= need)]
     rng = secrets.SystemRandom()
-    if c["panel_require_human"]:
-        humans = [j for j in pool if j.human]
-        if not humans:
-            return None
-        first = rng.choice(humans)
-        rest = rng.sample([j for j in pool if j is not first], n - 1)
-        return [first, *rest]
-    return rng.sample(pool, n)
+    n = 1 if stage == "trial" else c["panel_size"]
+    chosen = None
+    if len(binding) >= n:
+        if stage == "appeal" and c["panel_require_human"]:
+            humans = [j for j in binding if j.human]
+            if humans:
+                first = rng.choice(humans)
+                chosen = [first, *rng.sample([j for j in binding if j is not first], n - 1)]
+        else:
+            chosen = rng.sample(binding, n)
+    picked = {norm_id(j.id) for j in chosen or []}
+    clerk_pool = [j for j in pool if not j.human and norm_id(j.id) not in picked]
+    clerks = rng.sample(clerk_pool, min(c["clerks"], len(clerk_pool)))
+    return {"binding": chosen, "clerks": clerks, "class": cls["name"], "tier": tier}
 
 
-def open_case(conn, now, bench: Bench, *, kind, stage, src: dict, deadline, approval_id=None, call_audit_id=None,
-              warrant_id=None, filing_text=None, appellant=None, parent_id=None, judges=None) -> dict:
+def open_case(conn, now, bench: Bench, policies, *, kind, stage, src: dict, deadline=None, approval_id=None,
+              call_audit_id=None, warrant_id=None, filing_text=None, appellant=None, parent_id=None, exclude=(),
+              tier=None, escalated_from=None) -> dict:
+    """Draw the bench and file the case. The deadline is the tier's SLA (else the court's trial/appeal ttl), capped
+    by *deadline* (the pending approval's own expiry)."""
     cid = "c-" + uuid.uuid4().hex
-    ids = [j.id for j in judges] if judges else []
+    drawn = draw_bench(bench, policies, kind=kind, stage=stage, src=src, exclude=exclude, tier=tier)
+    ids = [j.id for j in drawn["binding"]] if drawn["binding"] else []
+    clerks = [j.id for j in drawn["clerks"]]
+    t = bench.tier(drawn["tier"]) if drawn["tier"] else None
+    ttl = (t or {}).get("sla_s") or bench.court["trial_ttl_s" if stage == "trial" else "appeal_ttl_s"]
+    due = now + ttl if deadline is None else min(deadline, now + ttl)
     status = "open" if ids else "no_bench"
     conn.execute(
         "INSERT INTO cases (case_id, kind, stage, parent_id, approval_id, call_audit_id, actor, subject, target, tool, "
         "exposed_name, arguments_json, request_hash, policy_version, warrant_id, filing_text, appellant, bench_json, "
-        "status, created_at, deadline) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        "clerks_json, doa_class, tier, escalated_from, status, created_at, deadline) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (cid, kind, stage, parent_id, approval_id, call_audit_id, src["actor"], src["subject"], src["target"],
          src["tool"], src.get("exposed_name"), src["arguments_json"], src["request_hash"], src["policy_version"],
-         warrant_id, filing_text, appellant, canonical(ids), status, now, deadline))
+         warrant_id, filing_text, appellant, canonical(ids), canonical(clerks), drawn["class"], drawn["tier"],
+         escalated_from, status, now, due))
     event(conn, now, cid, "filed", appellant or src["actor"], {"kind": kind, "stage": stage, "parent_id": parent_id,
-                                                               "approval_id": approval_id, "warrant_id": warrant_id})
-    event(conn, now, cid, "empaneled" if ids else "no_bench", None, {"bench": ids})
+                                                               "approval_id": approval_id, "warrant_id": warrant_id,
+                                                               "class": drawn["class"], "tier": drawn["tier"],
+                                                               "escalated_from": escalated_from})
+    event(conn, now, cid, "empaneled" if ids else "no_bench", None, {"bench": ids, "clerks": clerks})
     return case_row(conn, cid)
 
 
@@ -389,12 +408,37 @@ def case_row(conn, case_id) -> dict | None:
     return dict(r) if r else None
 
 
-def sweep(conn, now) -> None:
-    """Open cases past their deadline expire. Nothing is granted by expiry (fail closed)."""
-    for r in conn.execute("SELECT case_id FROM cases WHERE status='open' AND deadline <= ?", (now,)).fetchall():
+def sweep(conn, now, bench: Bench | None = None, policies=None) -> None:
+    """Open cases past their deadline (the docket SLA). The tier's on_timeout says what happens; nothing is ever
+    granted by a timeout:
+    - pending: the case expires; the request stays pending until its own expiry (a principal can still decide it);
+    - deny: the case is decided deny (the seat may appeal a trial);
+    - escalate: a new case at the next tier up (same stage); past the top tier, as pending."""
+    for r in conn.execute("SELECT * FROM cases WHERE status='open' AND deadline <= ?", (now,)).fetchall():
         conn.execute("UPDATE cases SET status='expired', decided_at=? WHERE case_id=? AND status='open'",
                      (now, r["case_id"]))
-        event(conn, now, r["case_id"], "expired", None, {})
+        t = bench.tier(r["tier"]) if bench is not None and r["tier"] else None
+        action = t["on_timeout"] if t else "pending"
+        event(conn, now, r["case_id"], "expired", None, {"on_timeout": action, "tier": r["tier"]})
+        if action == "deny":
+            withdraw_leave(conn, now, r, "docket SLA: denied on timeout")
+            conn.execute("UPDATE cases SET status='decided', outcome='deny' WHERE case_id=?", (r["case_id"],))
+            event(conn, now, r["case_id"], "decided", "sla", {"verb": "deny", "outcome": "deny",
+                                                              "precedent_id": None, "vary": []})
+        elif action == "escalate" and policies is not None:
+            names = bench.tier_names()
+            up = names.index(r["tier"]) + 1
+            if up < len(names):
+                appr = conn.execute("SELECT expires_at FROM approvals WHERE approval_id=? AND status='pending'",
+                                    (r["approval_id"],)).fetchone() if r["approval_id"] else None
+                if r["stage"] == "trial" and r["approval_id"] and appr is None:
+                    continue                                    # the request itself is gone: nothing to escalate
+                open_case(conn, now, bench, policies, kind=r["kind"], stage=r["stage"], src=dict(r),
+                          deadline=appr["expires_at"] if appr else None, approval_id=r["approval_id"],
+                          call_audit_id=r["call_audit_id"], warrant_id=r["warrant_id"],
+                          filing_text=r["filing_text"], appellant=r["appellant"], parent_id=r["parent_id"],
+                          exclude=json.loads(r["bench_json"]) if r["stage"] == "appeal" else (),
+                          tier=names[up], escalated_from=r["case_id"])
 
 
 def votes(conn, case_id) -> list[dict]:
@@ -476,8 +520,8 @@ def apply_ruling(conn, now, key, policies, case, verb, outcome, vary, by, *, bin
 def rule(conn, now, key, bench: Bench, policies, case_id, judge, verb, outcome=None, vary=None, reason="", *,
          via) -> dict:
     """A judge's ruling (trial) or vote (appeal). via: 'cli' (human identities only) or 'seat' (the agent seat
-    itself, authenticated by the gateway)."""
-    sweep(conn, now)
+    itself, authenticated by the gateway). An advisory clerk's vote is recorded as an opinion and decides nothing."""
+    sweep(conn, now, bench, policies)
     case = case_row(conn, case_id)
     if case is None:
         raise ValueError("no such case")
@@ -490,10 +534,18 @@ def rule(conn, now, key, bench: Bench, policies, case_id, judge, verb, outcome=N
         raise ValueError("an agent judge rules through its own seat (office rule), not the host CLI")
     if via == "seat" and who.human:
         raise ValueError("a human judge rules through the host CLI")
-    if norm_id(who.id) not in {norm_id(x) for x in json.loads(case["bench_json"])}:
+    clerk = norm_id(who.id) in {norm_id(x) for x in json.loads(case["clerks_json"] or "[]")}
+    if not clerk and norm_id(who.id) not in {norm_id(x) for x in json.loads(case["bench_json"])}:
         raise ValueError("not on this case's bench")
     verb, outcome, vary = check_verb(verb, outcome, vary)
     reason = clean_text(reason or "", min_len=0, max_len=bench.court["text_max"], what="reason")
+    if clerk:
+        if any(norm_id(e["who"]) == norm_id(who.id) for e in conn.execute(
+                "SELECT who FROM court_events WHERE case_id=? AND kind='opinion'", (case_id,))):
+            raise ValueError("this clerk has already given an opinion")
+        event(conn, now, case_id, "opinion", who.id, {"verb": verb, "outcome": outcome, "vary": vary,
+                                                      "reason": reason, "stage": case["stage"], "advisory": True})
+        return case_row(conn, case_id)
     if verb == "precedent":
         shape_of(json.loads(case["arguments_json"]), vary)            # vary must name real arguments
         if case["stage"] == "trial" and case["kind"] == "petition" and outcome == "allow":
@@ -531,7 +583,7 @@ def tally(vs: list[dict], n: int) -> tuple[str, str | None, list]:
 def appeal(conn, now, bench: Bench, policies, case_id, *, party, text) -> dict:
     """party: the seat id (appeals a refusal) or a principal (appeals a grant, for the office). One appeal per party
     per trial; the panel's ruling is final."""
-    sweep(conn, now)
+    sweep(conn, now, bench, policies)
     trial = case_row(conn, case_id)
     if trial is None:
         raise ValueError("no such case")
@@ -552,7 +604,8 @@ def appeal(conn, now, bench: Bench, policies, case_id, *, party, text) -> dict:
         if trial["outcome"] != "allow":
             raise ValueError("nothing for the office to appeal: the trial refused the call")
         text = clean_text(text or "", min_len=0, max_len=c["text_max"], what="appeal text")
-    if conn.execute("SELECT 1 FROM cases WHERE parent_id=? AND appellant=?", (case_id, side)).fetchone():
+    if conn.execute("SELECT 1 FROM cases WHERE stage='appeal' AND request_hash=? AND policy_version=? AND "
+                    "appellant=?", (trial["request_hash"], trial["policy_version"], side)).fetchone():
         raise ValueError(f"the {side} has already appealed this case")
     if _ttl_policy(policies, trial) is None:
         raise ValueError("the seat's policy changed since the call; re-issue the call")
@@ -560,10 +613,9 @@ def appeal(conn, now, bench: Bench, policies, case_id, *, party, text) -> dict:
         withdraw_leave(conn, now, trial, "appealed by the office")
         conn.execute("UPDATE precedents SET status='overruled', overruled_at=?, overruled_by=?, "
                      "overrule_reason='appealed' WHERE case_id=? AND status='live'", (now, who, case_id))
-    panel = draw_panel(bench, trial["kind"], trial["actor"], trial["target"], json.loads(trial["bench_json"]))
-    case = open_case(conn, now, bench, kind=trial["kind"], stage="appeal", src=trial, deadline=now + c["appeal_ttl_s"],
+    case = open_case(conn, now, bench, policies, kind=trial["kind"], stage="appeal", src=trial,
                      call_audit_id=trial["call_audit_id"], warrant_id=trial["warrant_id"], filing_text=text,
-                     appellant=side, parent_id=case_id, judges=panel)
+                     appellant=side, parent_id=case_id, exclude=json.loads(trial["bench_json"]))
     event(conn, now, case["case_id"], "appeal", who, {"side": side, "trial": case_id})
     return case
 
@@ -571,7 +623,7 @@ def appeal(conn, now, bench: Bench, policies, case_id, *, party, text) -> dict:
 def sovereign(conn, now, key, bench: Bench, policies, case_id, by, verb, outcome=None, vary=None, reason="") -> dict:
     """The sovereign acting directly on any open or decided case (not a panel): final, binding."""
     who = bench.principal(by)
-    sweep(conn, now)
+    sweep(conn, now, bench, policies)
     case = case_row(conn, case_id)
     if case is None:
         raise ValueError("no such case")
@@ -608,10 +660,8 @@ def petition(conn, now, bench: Bench, policies, audit_id, actor, text, call_view
                     "stage='trial' AND status IN ('open','decided','no_bench')",
                     (row["request_hash"], row["policy_version"])).fetchone():
         raise ValueError("this exact call has already been petitioned")
-    judge = draw_trial_judge(bench, "petition", actor, row["target"])
-    return open_case(conn, now, bench, kind="petition", stage="trial", src=dict(row),
-                     deadline=now + c["trial_ttl_s"], call_audit_id=audit_id, filing_text=text,
-                     judges=[judge] if judge else None)
+    return open_case(conn, now, bench, policies, kind="petition", stage="trial", src=dict(row),
+                     call_audit_id=audit_id, filing_text=text)
 
 
 def docket_view(conn, case: dict, policies, warrants_by_id=None) -> dict:
@@ -630,11 +680,85 @@ def docket_view(conn, case: dict, policies, warrants_by_id=None) -> dict:
         if case["warrant_id"] else None
     parent = case_row(conn, case["parent_id"]) if case["parent_id"] else None
     return {"case_id": case["case_id"], "kind": case["kind"], "stage": case["stage"], "status": case["status"],
-            "deadline": case["deadline"], "bench": json.loads(case["bench_json"]), "seat": case["actor"],
+            "deadline": case["deadline"], "bench": json.loads(case["bench_json"]),
+            "clerks": json.loads(case.get("clerks_json") or "[]"), "class": case.get("doa_class"),
+            "tier": case.get("tier"), "seat": case["actor"],
             "subject": case["subject"], "target": case["target"], "tool": case["tool"],
             "arguments": json.loads(case["arguments_json"]), "filing_text": case["filing_text"],
             "appellant": case["appellant"], "policy_entry": rule_view, "warrant": json.loads(w[0]) if w else None,
             "precedents": precs, "trial": None if parent is None else {
                 "case_id": parent["case_id"], "outcome": parent["outcome"], "filing_text": parent["filing_text"],
                 "votes": votes(conn, parent["case_id"])},
-            "votes": votes(conn, case["case_id"]), "notice": DATA_NOTICE}
+            "votes": votes(conn, case["case_id"]), "opinions": opinions(conn, case["case_id"]), "notice": DATA_NOTICE}
+
+
+def opinions(conn, case_id) -> list[dict]:
+    return [{"who": r["who"], **json.loads(r["data_json"])} for r in conn.execute(
+        "SELECT who, data_json FROM court_events WHERE case_id=? AND kind='opinion' ORDER BY event_id", (case_id,))]
+
+
+def _side(v) -> str:
+    return "allow" if v["verb"] == "leave" or (v["verb"] == "precedent" and v["outcome"] == "allow") else "deny"
+
+
+def stats(conn, bench: Bench) -> dict:
+    """Per class: how often an agent clerk's advisory vote matched the binding ruling of an all-human bench. For
+    leadership deciding whether to delegate a class (agents_bind); the code never delegates by itself."""
+    out: dict = {}
+    for r in conn.execute("SELECT case_id, doa_class, bench_json, outcome FROM cases WHERE status='decided'"):
+        judges = [bench.get(j) for j in json.loads(r["bench_json"])]
+        if not judges or not all(j is not None and j.human for j in judges):
+            continue
+        for o in opinions(conn, r["case_id"]):
+            s = out.setdefault(r["doa_class"] or "default", {"opinions": 0, "agreed": 0, "by_agent": {}})
+            ok = _side(o) == r["outcome"]
+            s["opinions"] += 1
+            s["agreed"] += ok
+            a = s["by_agent"].setdefault(o["who"], {"opinions": 0, "agreed": 0})
+            a["opinions"] += 1
+            a["agreed"] += ok
+    for s in out.values():
+        s["rate"] = round(s["agreed"] / s["opinions"], 4) if s["opinions"] else None
+    return out
+
+
+def export(conn, policies, min_count: int = 3) -> list[dict]:
+    """Codification for leadership review, never applied: live allow precedents, and tools a court allowed at least
+    min_count times, as candidate policy entries (ask -> allow, appealable deny -> ask) with their evidence."""
+    out = []
+    groups: dict = {}
+    for p in conn.execute("SELECT body_json FROM precedents WHERE status='live' AND outcome='allow'"):
+        b = json.loads(p[0])
+        groups.setdefault((b["actor"], b["target"], b["tool"]), {"precedents": [], "cases": []})["precedents"].append(b)
+    for c in conn.execute("SELECT * FROM cases WHERE status='decided' AND outcome='allow'"):
+        groups.setdefault((c["actor"], c["target"], c["tool"]), {"precedents": [], "cases": []})["cases"].append(
+            dict(c))
+    for (seat, target, tool), g in sorted(groups.items()):
+        if not g["precedents"] and len(g["cases"]) < min_count:
+            continue
+        pol = policies.get(seat)
+        r = pol.tool(target, tool) if pol else None
+        mode = None if r is None else ("ask" if r.mode == "gate" else r.mode)
+        suggest = {"ask": "allow", "deny": "ask"}.get(mode)
+        if suggest is None:
+            continue
+        values: dict = {}
+        for c in g["cases"]:
+            for k, v in json.loads(c["arguments_json"]).items():
+                values.setdefault(k, set()).add(canonical(v))
+        for b in g["precedents"]:
+            for k, v in b["shape"]["pinned"].items():
+                values.setdefault(k, set()).add(canonical(v))
+        varied = {k for b in g["precedents"] for k in b["shape"]["varied"]}
+        lines = [f"# suggestion for {seat}: {len(g['cases'])} allowed case(s), {len(g['precedents'])} live "
+                 f"precedent(s); review before adopting", "[[tools]]", f"target = {json.dumps(target)}",
+                 f"name = {json.dumps(tool)}", f"mode = {json.dumps(suggest)}"]
+        for k in sorted(values):
+            if k in varied or len(values[k]) > 10:
+                continue
+            lines.append(f"  [tools.args.{k}]")
+            lines.append(f"  allow = [{', '.join(sorted(values[k]))}]")
+        out.append({"seat": seat, "target": target, "tool": tool, "current_mode": mode, "suggested_mode": suggest,
+                    "cases": [c["case_id"] for c in g["cases"]],
+                    "precedents": [b["precedent_id"] for b in g["precedents"]], "toml": "\n".join(lines)})
+    return out

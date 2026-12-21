@@ -353,13 +353,13 @@ def test_tampered_precedent_is_ignored(court, tmp_path):
 
 
 def test_who_may_rule(court, clock):
-    gate, store, _ = court()
-    d = None
-    for i in range(60):                                   # find a case drawn to the agent judge
-        d = gate.decide(call(arguments={"channel": "#lab", "text": f"q{i}"}))
-        if trial_judge(store, d.case_id) == "clerk":
-            break
-    assert trial_judge(store, d.case_id) == "clerk"
+    delegated = {"identities": [{"id": "principal", "kind": "human", "tags": ["role:principal"]},
+                                {"id": "hana", "kind": "human", "tags": ["justice:mail"]},
+                                {"id": "clerk", "kind": "agent", "tags": ["justice:*"]}]}
+    delegated["classes"] = [{"name": "chat-routine", "tools": ["chat.*"], "agents_bind": True}]  # earned autonomy
+    gate, store, _ = court(bench=delegated)
+    d = gate.decide(call())
+    assert trial_judge(store, d.case_id) == "clerk"                 # the only justice; binding for this class
     with pytest.raises(ValueError, match="own seat"):
         gate.rule(d.case_id, "clerk", "leave")                      # the host CLI can't speak for an agent
     with pytest.raises(ValueError, match="bench"):
@@ -369,6 +369,106 @@ def test_who_may_rule(court, clock):
     gate.rule(d.case_id, "clerk", "leave", reason="routine", via="seat")
     with pytest.raises(ValueError, match="decided"):
         gate.rule(d.case_id, "clerk", "deny", via="seat")
+
+
+def test_agent_justices_only_advise_unless_the_class_is_delegated(court):
+    gate, store, _ = court()
+    for i in range(30):
+        d = gate.decide(call(arguments={"channel": "#lab", "text": f"x{i}"}))
+        c = store.rows("cases", "case_id=?", (d.case_id,))[0]
+        assert trial_judge(store, d.case_id) in {"principal", "hana", "ivo", "jun"}
+        assert json.loads(c["clerks_json"]) == ["clerk"]           # researcher-2 shares the requester's lineage
+    gate.rule(d.case_id, "clerk", "deny", reason="looks off", via="seat")       # advisory: decides nothing
+    assert store.rows("cases", "case_id=?", (d.case_id,))[0]["status"] == "open"
+    with pytest.raises(ValueError, match="already given"):
+        gate.rule(d.case_id, "clerk", "leave", via="seat")
+    gate.rule(d.case_id, trial_judge(store, d.case_id), "leave", reason="fine")
+    view = gate.case(d.case_id)
+    assert [o["who"] for o in view["opinions"]] == ["clerk"] and view["opinions"][0]["advisory"]
+    assert gate.stats()["default"] == {"opinions": 1, "agreed": 0, "rate": 0.0,
+                                       "by_agent": {"clerk": {"opinions": 1, "agreed": 0}}}
+
+
+TIERED = {
+    "court": {"panel_size": 1, "clerks": 0},
+    "tiers": [{"name": "lead", "sla_s": 100, "on_timeout": "escalate"},
+              {"name": "director", "sla_s": 100, "on_timeout": "deny"},
+              {"name": "exec", "sla_s": 100, "on_timeout": "pending"}],
+    "classes": [{"name": "spend-small", "tools": ["chat.send_message"], "arg": "amount", "max": 50,
+                 "trial_tier": "lead", "appeal_tier": "director"},
+                {"name": "spend-large", "tools": ["chat.send_message"], "arg": "amount", "min": 50.01,
+                 "trial_tier": "director", "appeal_tier": "exec"}],
+    "identities": [
+        {"id": "principal", "kind": "human", "tags": ["role:principal"]},
+        {"id": "lea", "kind": "human", "tags": ["justice:*"], "tier": "lead"},
+        {"id": "dina", "kind": "human", "tags": ["justice:*"], "tier": "director"},
+        {"id": "eli", "kind": "human", "tags": ["justice:*"], "tier": "exec"},
+        {"id": "notier", "kind": "human", "tags": ["justice:*"]},
+    ],
+}
+
+
+def test_delegation_of_authority_tiers_pick_the_bench(court):
+    gate, store, _ = court(bench=TIERED)
+    small = gate.decide(call(arguments={"channel": "#lab", "text": "a", "amount": 10}))
+    large = gate.decide(call(arguments={"channel": "#lab", "text": "a", "amount": 500}))
+    unclear = gate.decide(call(arguments={"channel": "#lab", "text": "a", "amount": "500"}))
+    assert trial_judge(store, small.case_id) in {"lea", "dina", "eli"}
+    assert trial_judge(store, large.case_id) in {"dina", "eli"}
+    assert store.rows("cases", "case_id=?", (large.case_id,))[0]["doa_class"] == "spend-large"
+    uc = store.rows("cases", "case_id=?", (unclear.case_id,))[0]
+    assert uc["doa_class"] == "spend-large" and uc["tier"] == "director"      # unreadable magnitude: senior class
+    for _ in range(20):                                          # notier never sits where a tier is required
+        d = gate.decide(call(arguments={"channel": "#lab", "text": f"{_}", "amount": 1}))
+        assert trial_judge(store, d.case_id) != "notier"
+    gate.rule(small.case_id, trial_judge(store, small.case_id), "deny")
+    ap = gate.appeal(small.case_id, "researcher", "a ten dollar test purchase, nothing more")
+    assert json.loads(ap["bench_json"])[0] in {"dina", "eli"} and ap["tier"] == "director"
+
+
+def test_segregation_of_duties_excludes_sponsor_subject_and_conflicts(court):
+    bench = {"identities": [
+        {"id": "alice@example.org", "kind": "human", "tags": ["justice:*"]},      # the seat's sponsor
+        {"id": "dave", "kind": "human", "tags": ["justice:*"]},                   # the call's subject
+        {"id": "manager", "kind": "human", "tags": ["justice:*"]},                # conflicted (the seat's chain)
+        {"id": "fair", "kind": "human", "tags": ["justice:*"]}],
+        "conflicts": {"researcher": ["manager"]}}
+    gate, store, _ = court(bench=bench)
+    for i in range(15):
+        d = gate.decide(call(arguments={"channel": "#lab", "text": f"s{i}"}, subject="dave"))
+        assert trial_judge(store, d.case_id) == "fair"
+
+
+def test_docket_sla_escalates_then_denies_never_allows(court, clock):
+    gate, store, _ = court(bench=TIERED)
+    d = gate.decide(call(arguments={"channel": "#lab", "text": "a", "amount": 10}))
+    first = store.rows("cases", "case_id=?", (d.case_id,))[0]
+    assert first["tier"] == "lead"
+    clock.advance(101)                                          # lead SLA: escalate to director
+    held = gate.decide(call(arguments={"channel": "#lab", "text": "a", "amount": 10}))
+    assert held.verdict == "pending"
+    esc = store.rows("cases", "escalated_from=?", (d.case_id,))
+    assert len(esc) == 1 and esc[0]["tier"] == "director" and trial_judge(store, esc[0]["case_id"]) in {"dina", "eli"}
+    clock.advance(101)                                          # director SLA: deny
+    r = gate.decide(call(arguments={"channel": "#lab", "text": "a", "amount": 10}))
+    assert r.verdict == "deny" and esc[0]["case_id"] in r.reason
+    assert [a["status"] for a in store.approvals()] == ["rejected"]
+
+
+def test_precedent_export_suggests_and_changes_nothing(court):
+    gate, store, src = court(bench=only_humans())
+    version = src.get("researcher").version
+    for t in ("a", "b", "c"):
+        d = gate.decide(call(arguments={"channel": "#lab", "text": t}))
+        gate.rule(d.case_id, trial_judge(store, d.case_id), "leave")
+    p = gate.decide(call(tool="delete_message", arguments={"id": 4}))
+    case = gate.petition(p.audit_id, "researcher", "stale notice; removing it is routine")
+    gate.sovereign(case["case_id"], "principal", "precedent", outcome="allow", vary=["id"])
+    out = {(x["tool"], x["suggested_mode"]): x for x in gate.export_precedent(min_count=3)}
+    assert set(out) == {("send_message", "allow"), ("delete_message", "ask")}
+    assert 'allow = ["#lab"]' in out[("send_message", "allow")]["toml"]
+    assert "tools.args.id" not in out[("delete_message", "ask")]["toml"]            # varied: no allow-list
+    assert src.get("researcher").version == version
 
 
 def test_trial_deadline_expires_and_grants_nothing(court, clock):
@@ -514,25 +614,27 @@ def test_tally():
 
 # ---- the seat's channel ----------------------------------------------------------------------------------------- #
 def test_selfservice_channel(court):
-    gate, store, _ = court(bench={**BENCH, "identities": [
+    bench = {**BENCH, "identities": [
         {"id": "principal", "kind": "human", "tags": ["role:principal"]},
-        {"id": "hana", "kind": "human", "tags": ["justice:mail"]},
-        {"id": "clerk", "kind": "agent", "tags": ["justice:chat"]}]})
+        {"id": "hana", "kind": "human", "tags": ["justice:chat"]},
+        {"id": "clerk", "kind": "agent", "tags": ["justice:chat"]}]}
+    gate, store, _ = court(bench=bench)
     gate.issue_warrant("principal", "researcher", {"tools": ["mail.*"]})
     ws = gate.selfservice("researcher", "warrants", {})
     assert ws["ok"] and [w["scope"]["tools"] for w in ws["result"]] == [["mail.*"]]
     assert gate.selfservice("clerk", "warrants", {})["result"] == []
     assert not gate.selfservice("researcher", "warrants", {"grantee": "clerk"})["ok"]
     assert not gate.selfservice("nobody", "warrants", {})["ok"]
-    d = gate.decide(call())                                   # only clerk is eligible: an agent judge
-    assert trial_judge(store, d.case_id) == "clerk"
-    dock = gate.selfservice("clerk", "docket", {})["result"]
+    d = gate.decide(call())
+    assert trial_judge(store, d.case_id) == "hana"
+    dock = gate.selfservice("clerk", "docket", {})["result"]               # the agent clerk's docket
     assert [c["case_id"] for c in dock] == [d.case_id] and "data" in dock[0]["notice"]
     assert gate.selfservice("researcher", "docket", {})["result"] == []
     bad = gate.selfservice("researcher", "rule", {"case_id": d.case_id, "verb": "leave"})
     assert not bad["ok"]                                       # the requester is not on its own bench
     ok = gate.selfservice("clerk", "rule", {"case_id": d.case_id, "verb": "deny", "reason": "no"})
-    assert ok["ok"] and ok["result"]["outcome"] == "deny"
+    assert ok["ok"] and ok["result"]["status"] == "open"       # advisory only
+    assert gate.selfservice("clerk", "docket", {})["result"] == []
     mine = gate.selfservice("researcher", "cases", {})["result"]
     assert [c["case_id"] for c in mine] == [d.case_id]
     p = gate.decide(call(tool="delete_message", arguments={"id": 3}))
@@ -540,7 +642,11 @@ def test_selfservice_channel(court):
     assert not r["ok"] and "characters" in r["error"]
     r = gate.selfservice("researcher", "petition", {"call_id": p.audit_id,
                                                     "text": "an obsolete notice of mine; please remove it"})
-    assert r["ok"] and r["result"]["status"] == "no_bench"     # no human justice for chat: fails closed
+    assert r["ok"] and r["result"]["status"] == "open"
+    gate.rule(r["result"]["case_id"], "hana", "deny", reason="keep it")
+    a = gate.selfservice("researcher", "appeal", {"case_id": r["result"]["case_id"],
+                                                  "text": "it names a person who asked to be removed"})
+    assert a["ok"] and a["result"]["status"] == "no_bench"     # one human justice can't fill a panel: fails closed
     assert gate.decide(call(tool="delete_message", arguments={"id": 3})).verdict == "deny"
 
 

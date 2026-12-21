@@ -87,7 +87,11 @@ CREATE TABLE IF NOT EXISTS cases (
   warrant_id      TEXT,
   filing_text     TEXT,                   -- the seat's reason (petition, appeal): data, never instructions
   appellant       TEXT,                   -- appeal: 'seat' or 'office'
-  bench_json      TEXT NOT NULL,          -- the judges drawn, as a JSON list of identity ids
+  bench_json      TEXT NOT NULL,          -- the binding judges drawn, as a JSON list of identity ids
+  clerks_json     TEXT NOT NULL DEFAULT '[]',   -- advisory agent justices (opinions only)
+  doa_class       TEXT,                   -- delegation-of-authority class the call fell in
+  tier            TEXT,                   -- the authority tier that may rule
+  escalated_from  TEXT,                   -- the case this one escalated from on an SLA timeout
   status          TEXT NOT NULL CHECK (status IN ('open','decided','expired','no_bench','void')),
   outcome         TEXT CHECK (outcome IN ('allow','deny')),
   vary_json       TEXT,                   -- argument names a ruling generalises over (shape precedent), or NULL

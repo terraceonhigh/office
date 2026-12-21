@@ -41,11 +41,14 @@ log = logging.getLogger("gate.bench")
 ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._@+-]{0,127}")
 TAG_RE = re.compile(r"(role:(principal|sysadmin))|(justice:[A-Za-z0-9*?._-]{1,64})")
 KINDS = ("human", "agent")
-_TOP = {"court", "identities"}
-_IDENT = {"id", "kind", "tags", "lineage"}
+_TOP = {"court", "identities", "tiers", "classes", "conflicts"}
+_IDENT = {"id", "kind", "tags", "lineage", "tier"}
+_TIER = {"name", "sla_s", "on_timeout"}
+_CLASS = {"name", "tools", "arg", "min", "max", "values", "trial_tier", "appeal_tier", "agents_bind"}
+ON_TIMEOUT = ("pending", "escalate", "deny")
 COURT_DEFAULTS = {"trial_ttl_s": 86400.0, "appeal_ttl_s": 259200.0, "panel_size": 3, "panel_require_human": True,
                   "overturn_deny_human_only": True, "petition_judge_human": True, "agent_precedent": False,
-                  "petition_min_reason": 40, "text_max": 4000}
+                  "petition_min_reason": 40, "text_max": 4000, "clerks": 1}
 KEY_MIN_BYTES = 32
 
 
@@ -64,6 +67,7 @@ class Identity:
     kind: str
     tags: frozenset
     lineage: str
+    tier: str | None = None
 
     @property
     def human(self) -> bool:
@@ -122,10 +126,111 @@ class Bench:
                 raise BenchError(f"{where}.lineage: must match {ID_RE.pattern}")
             if kind == "agent" and {"role:principal", "role:sysadmin"} & set(tags):
                 raise BenchError(f"{where}: an agent cannot hold a principal or sysadmin role")
+            tier = e.get("tier")
+            if tier is not None and not isinstance(tier, str):
+                raise BenchError(f"{where}.tier: must be a tier name")
             key = norm_id(iid)
             if key in self.identities:
                 raise BenchError(f"{where}.id: duplicate identity {iid!r}")
-            self.identities[key] = Identity(iid, kind, frozenset(tags), norm_id(lineage))
+            self.identities[key] = Identity(iid, kind, frozenset(tags), norm_id(lineage), tier)
+        # delegation of authority: tiers (lowest first), request classes, conflicts (segregation of duties)
+        tiers = d.get("tiers", [])
+        if not isinstance(tiers, list):
+            raise BenchError("bench.tiers: must be a list of tables")
+        self.tiers: list[dict] = []
+        for i, t in enumerate(tiers):
+            where = f"tiers[{i}]"
+            if not isinstance(t, dict) or set(t) - _TIER or not isinstance(t.get("name"), str) \
+                    or not ID_RE.fullmatch(t["name"]):
+                raise BenchError(f"{where}: needs a name; keys {sorted(_TIER)}")
+            sla = t.get("sla_s")
+            if sla is not None and (not isinstance(sla, (int, float)) or isinstance(sla, bool) or not 0 < sla < 1e9):
+                raise BenchError(f"{where}.sla_s: must be a positive number")
+            ot = t.get("on_timeout", "pending")
+            if ot not in ON_TIMEOUT:
+                raise BenchError(f"{where}.on_timeout: one of {ON_TIMEOUT} (never allow)")
+            if t["name"] in self.tier_names():
+                raise BenchError(f"{where}.name: duplicate tier")
+            self.tiers.append({"name": t["name"], "sla_s": None if sla is None else float(sla), "on_timeout": ot})
+        for i in self.identities.values():
+            if i.tier is not None and i.tier not in self.tier_names():
+                raise BenchError(f"identity {i.id}: unknown tier {i.tier!r}")
+        classes = d.get("classes", [])
+        if not isinstance(classes, list):
+            raise BenchError("bench.classes: must be a list of tables")
+        self.classes: list[dict] = []
+        for i, c in enumerate(classes):
+            self.classes.append(self._class(c, f"classes[{i}]"))
+        conflicts = d.get("conflicts", {})
+        if not isinstance(conflicts, dict) or not all(
+                isinstance(k, str) and isinstance(v, list) and all(isinstance(x, str) for x in v)
+                for k, v in conflicts.items()):
+            raise BenchError("bench.conflicts: a table of seat = [identity ids]")
+        self.conflicts = {norm_id(k): {norm_id(x) for x in v} for k, v in conflicts.items()}
+
+    def tier_names(self) -> list[str]:
+        return [t["name"] for t in getattr(self, "tiers", [])]
+
+    def rank(self, tier) -> int:
+        names = self.tier_names()
+        return names.index(tier) if tier in names else -1
+
+    def tier(self, name) -> dict | None:
+        return next((t for t in self.tiers if t["name"] == name), None)
+
+    def _class(self, c, where) -> dict:
+        if not isinstance(c, dict) or set(c) - _CLASS or not isinstance(c.get("name"), str) \
+                or not ID_RE.fullmatch(c["name"]):
+            raise BenchError(f"{where}: needs a name; keys {sorted(_CLASS)}")
+        tools = c.get("tools")
+        if not isinstance(tools, list) or not tools or not all(isinstance(t, str) and "." in t for t in tools):
+            raise BenchError(f"{where}.tools: a non-empty list of 'target.tool' globs")
+        arg = c.get("arg")
+        if arg is not None and not isinstance(arg, str):
+            raise BenchError(f"{where}.arg: an argument name")
+        for k in ("min", "max"):
+            if k in c and (arg is None or not isinstance(c[k], (int, float)) or isinstance(c[k], bool)):
+                raise BenchError(f"{where}.{k}: a number, with arg")
+        if "values" in c and (arg is None or not isinstance(c["values"], list) or not c["values"]):
+            raise BenchError(f"{where}.values: a non-empty list, with arg")
+        for k in ("trial_tier", "appeal_tier"):
+            if k in c and c[k] not in self.tier_names():
+                raise BenchError(f"{where}.{k}: unknown tier")
+        if not isinstance(c.get("agents_bind", False), bool):
+            raise BenchError(f"{where}.agents_bind: a boolean")
+        return dict(c)
+
+    def classify(self, target: str, tool: str, arguments: dict) -> dict:
+        """The first class whose tools glob and magnitude match; else 'default'. Tiers default to the lowest
+        (trial) and the next one up (appeal). A class with a magnitude needs the argument to be present."""
+        names = self.tier_names()
+        dflt = {"name": "default", "trial_tier": names[0] if names else None,
+                "appeal_tier": names[min(1, len(names) - 1)] if names else None, "agents_bind": False}
+        def out(c):
+            return {**dflt, **{k: c[k] for k in ("name", "trial_tier", "appeal_tier", "agents_bind") if k in c}}
+        unclear = []
+        for c in self.classes:
+            if not any(fnmatch.fnmatchcase(f"{target}.{tool}", g) for g in c["tools"]):
+                continue
+            if c.get("arg") is not None:
+                v = arguments.get(c["arg"]) if isinstance(arguments, dict) else None
+                if "values" in c:
+                    if not isinstance(v, (str, int, float, bool)):
+                        unclear.append(c)
+                        continue
+                    if not any(type(v) is type(x) and v == x for x in c["values"]):
+                        continue
+                if "min" in c or "max" in c:
+                    if not isinstance(v, (int, float)) or isinstance(v, bool) or v != v:
+                        unclear.append(c)
+                        continue
+                    if ("min" in c and v < c["min"]) or ("max" in c and v > c["max"]):
+                        continue
+            return out(c)
+        if unclear:     # the magnitude can't be read: the most senior of the classes it might be, never a lower one
+            r = lambda c: (self.rank(out(c)["appeal_tier"]), self.rank(out(c)["trial_tier"]))  # noqa: E731
+            return {**out(max(unclear, key=r)), "agents_bind": False}
+        return dflt
 
     def get(self, ident) -> Identity | None:
         return self.identities.get(norm_id(ident)) if isinstance(ident, str) and ident.strip() else None
