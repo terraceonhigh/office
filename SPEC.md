@@ -1276,3 +1276,10 @@ authenticate the seat.
   grants are voided once.
 - constitution: amendment votes cannot be withdrawn (court votes can). A member who changes their mind votes nay on
   a new proposal, or the sovereign lets the ruling expire unused.
+- constitution: a gate (or anyone) holding the gate key and write access to its DB can forge a granted amendment
+  ruling for a generation the registry has already built, and `office-gen switch --amendment` accepts it. This is the
+  same trust class as lifts and warrants. Such a gate still cannot build or sign a generation: the constitution key
+  is separate, and `office-gen` refuses it if it equals the gate key.
+- constitution: if the process dies between the flip of `current` and the COMMIT (SIGKILL, power loss), the new
+  generation is in force with nothing on record. Any other failure there puts `current` back (tested). Drift
+  detection then refuses every amendment until break-glass names what is in force.

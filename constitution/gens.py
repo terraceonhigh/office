@@ -414,6 +414,21 @@ class Generations:
                 os.close(dfd)
         return self.verify(0)
 
+    def clear_current(self) -> None:
+        """Remove `current` (only to undo a genesis flip whose transaction failed)."""
+        self._need_key()
+        dfd = self._dir_fd()
+        try:
+            try:
+                st = os.stat(CURRENT, dir_fd=dfd, follow_symlinks=False)
+            except FileNotFoundError:
+                return
+            if stat.S_ISLNK(st.st_mode):
+                os.unlink(CURRENT, dir_fd=dfd)
+                os.fsync(dfd)
+        finally:
+            os.close(dfd)
+
     # -- switch -------------------------------------------------------------------------------------------------- #
     def flip(self, n: int) -> None:
         """Point `current` at generation n in one rename. Call under lock(), after verify()."""

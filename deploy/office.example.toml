@@ -20,7 +20,9 @@ ordinary_quorum = "majority"          # of the court's binding members; or an in
 entrenched_court = "assembly"
 entrenched_quorum = "2/3"             # a supermajority; never less than a majority or the court's own quorum
 entrenched = ["seats.*.caps", "gateway"]
-root_key = "ed25519:d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"  # REPLACE: your offline key
+# REPLACE root_key with your own offline key (office-gen keygen, or openssl genpkey -algorithm ed25519, on an offline
+# machine). This placeholder is RFC 8032's first test vector, whose private key is published.
+root_key = "ed25519:d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
 agents_may_amend = "none"             # none | ordinary | all (anything but none needs autonomy_acknowledged)
 ttl_s = 604800                        # an open amendment expires (refused) after a week
 ruling_ttl_s = 604800                 # a granted amendment must be switched to within a week

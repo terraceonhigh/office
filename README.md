@@ -359,7 +359,9 @@ office-gen propose --rollback --as principal   # rollback is an amendment too
   - Files are 0444, directories 0555.
   - `manifest.json` lists the sha256 of every file, office.toml included, and the generation number.
   - It is signed (`manifest.sig`) with the constitution key: an HMAC key in an owner-only file, separate from the
-    gate key. The gate never builds or switches anything, so a compromised gate cannot mint a generation.
+    gate key (`office-gen` refuses the two being equal). The gate never builds or switches anything, so a
+    compromised gate cannot mint a generation. It can still, as for lifts, write a forged "granted" ruling into its
+    own DB for a generation the registry has already built (SPEC 11).
   - `current` is a relative symlink to a bare number, flipped with one `rename`.
   - Verification reads every file without following symlinks. It refuses an extra file (a stray
     `policies/<seat>.toml` the gate's glob would load), a missing or changed one, a symlink, a FIFO, an unknown

@@ -170,9 +170,13 @@ def test_render_round_trip_equals_the_example_configs():
     assert json.loads(files["agentgateway.json"]) == gw
     assert tomllib.loads(files["tickets.toml"].decode()) == tk
     assert tomllib.loads(files["engines/researcher.toml"].decode()) == eng["researcher"]
+    from gate.bench import Bench
     for prof in sorted((DEPLOY / "profiles").glob("*.toml")):          # every example bench round-trips too
         b = tomllib.loads(prof.read_text())
-        assert tomllib.loads(dumps({k: v for k, v in b.items()})) == b
+        if "seat" in b:                                                  # (a seat policy, not a bench)
+            continue
+        assert tomllib.loads(dumps(b)) == b
+        Bench(tomllib.loads(dumps(b)))                                   # and still loads
 
 
 def test_example_office_toml_renders_the_example_policy_and_gateway(tmp_path):
@@ -891,3 +895,72 @@ def test_host_commands_and_paths_are_entrenched(edit, path):
     edit(d)
     _, cls = classify_docs(base, d)
     assert path in cls.entrenched_changes
+
+
+@pytest.mark.parametrize("genesis", [False, True])
+def test_a_failure_after_the_flip_puts_current_back(tmp_path, monkeypatch, genesis):
+    """The flip is the transaction's last step; if anything fails after it (the COMMIT), `current` goes back."""
+    from constitution import ed25519
+    from constitution.gens import genesis_statement
+    o = Office(tmp_path)
+    real = o.gens.flip
+
+    def flip_then_fail(n):
+        real(n)
+        raise OSError("commit failed")
+    if genesis:
+        g = o.build()
+        o.gens.attach_root(0, ed25519.sign(ROOT_SK, genesis_statement(g.hash)))
+        monkeypatch.setattr(o.gens, "flip", flip_then_fail)
+        with pytest.raises(OSError):
+            o.c.switch(0, genesis=True)
+        assert o.gens.current() is None and o.c.history() == []
+        return
+    o.genesis()
+    g, a = o.amend(widened(o.doc), ["cfo", "general-counsel"])
+    monkeypatch.setattr(o.gens, "flip", flip_then_fail)
+    with pytest.raises(OSError):
+        o.c.switch(g.n, amendment_id=a["amendment_id"])
+    monkeypatch.setattr(o.gens, "flip", real)
+    assert o.gens.current() == 0 and len(o.c.history()) == 1
+    assert o.c.show(a["amendment_id"])["status"] == "granted"
+
+
+def test_cli_refuses_the_gate_key_as_constitution_key(tmp_path, capsys):
+    from constitution import ed25519
+    from constitution.cli import main
+    k, rp = tmp_path / "same.key", tmp_path / "root.pub"
+    k.write_bytes(GKEY)
+    os.chmod(k, 0o600)
+    rp.write_text(ed25519.public_pem(root_pub()))
+    (tmp_path / "gens").mkdir()
+    assert main(["--generations", str(tmp_path / "gens"), "--constitution-key", str(k), "--root-pub", str(rp),
+                 "--db", str(tmp_path / "g.db"), "--key", str(k), "amendments"]) == 2
+    assert "must not be the gate key" in capsys.readouterr().err
+
+
+def test_open_cases_in_a_court_a_switch_removes_fail_closed(tmp_path):
+    from gate.bench import FileBench
+    from gate.core import CallRequest, Gate
+    from gate.policy import DirPolicySource
+    o = Office(tmp_path)
+    o.doc["courts"].insert(0, {"name": "comms", "jurisdiction": ["chat.*"], "bench": ["justice:chat"],
+                               "panel_size": 1, "powers": ["deny", "leave", "precedent"]})
+    o.genesis()
+    kf = tmp_path / "gate.key"
+    kf.write_bytes(GKEY)
+    os.chmod(kf, 0o600)
+    gate = Gate(DirPolicySource(o.gdir / "current" / "policies"), o.store, clock=o.clock,
+                bench=FileBench(o.gdir / "current" / "bench.toml", kf))
+    req = CallRequest("researcher", None, "chat", "send_message", {"channel": "#lab", "text": "hi"})
+    d = gate.decide(req)
+    assert d.verdict == "pending" and o.store.rows("cases")[0]["court"] == "comms"
+    nxt = copy.deepcopy(o.doc)
+    nxt["courts"].pop(0)                                     # the comms court is gone; trial covers chat.* now
+    g, a = o.amend(nxt, ["cfo", "general-counsel"])
+    o.c.switch(g.n, amendment_id=a["amendment_id"])
+    gate.docket()                                            # any court command sweeps the docket
+    case = o.store.rows("cases")[0]
+    assert case["status"] == "no_bench"
+    assert o.store.rows("court_events", "case_id = ? AND kind = 'court_removed'", (case["case_id"],))
+    assert gate.decide(req).verdict != "allow"

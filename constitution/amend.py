@@ -406,72 +406,16 @@ class Constitution:
         key = self.gate_key() if how == "amendment" else None
         with self.gens.lock():
             cur_n = self.gens.current()
-            cur = self.gens.verify(cur_n) if cur_n is not None else None
-            if cur is not None and how == "amendment":
-                self._check_drift(cur)
-            tgt = self.gens.load(n)                     # re-verified under the lock, right before the flip
-            if cur is not None and cur.hash == tgt.hash:
-                raise AmendError(f"generation {n} is already in force")
-            with self.store.transaction() as conn:
-                self._sweep(conn, now, cur.hash if cur else None)
-                autonomous, ref, reason = False, None, ""
-                if how == "genesis":
-                    if cur is not None or n != 0:
-                        raise AmendError("genesis is the first switch, to generation 0, with nothing in force")
-                    if conn.execute("SELECT 1 FROM generation_switches LIMIT 1").fetchone():
-                        raise AmendError("a generation was in force before: `current` is missing, so recover with "
-                                         "break-glass (the root key), never a second genesis")
-                    ref, reason = tgt.hash, "genesis: generation 0, signed by the root key"
-                elif how == "amendment":
-                    row = self._row(conn, amendment_id)
-                    if row is None:
-                        raise AmendError("no such amendment")
-                    if row["status"] != "granted":
-                        raise AmendError(f"amendment is {row['status']}, not granted")
-                    body = json.loads(row["ruling_json"])
-                    if not hmac.compare_digest(hmac.new(key, row["ruling_json"].encode(), hashlib.sha256).hexdigest(),
-                                               row["ruling_sig"] or ""):
-                        raise AmendError("the ruling's signature does not verify")
-                    if body["to_hash"] != tgt.hash or body["to_gen"] != n:
-                        raise AmendError("the ruling is for another generation than this one")
-                    if body["from_hash"] != (cur.hash if cur else None):
-                        raise AmendError("the ruling was made against another generation in force (stale)")
-                    if now >= body["expires_at"]:
-                        raise AmendError("the ruling has expired")
-                    if conn.execute("SELECT COUNT(*) FROM generation_switches").fetchone()[0] != body["switches"]:
-                        raise AmendError("the office has switched since this ruling (stale): a ruling is spent by "
-                                         "the first switch after it, even one back to the same generation")
-                    if conn.execute("UPDATE amendments SET status='enacted', enacted_at=? WHERE amendment_id=? AND "
-                                    "status='granted'", (now, amendment_id)).rowcount != 1:
-                        raise AmendError("the ruling has already been used")
-                    autonomous = bool(body["autonomous"])
-                    ref = amendment_id
-                    reason = (f"amendment {amendment_id} ({body['kind']}): ayes {len(body['ayes'])}, quorum "
-                              f"{body['quorum']}" + (f", sovereign {body['sovereign_ayes']}/{body['sovereign_quorum']}"
-                                                     if body["sovereign_quorum"] else "") +
-                              (", autonomous: no human vote" if autonomous else ""))
-                else:
-                    st = self._check_root(conn, now, statement, root_sig, cur, tgt)
-                    ref = sha256(statement)
-                    reason = f"BREAK-GLASS: the root key switched generation {cur_n} -> {n} (nonce {st['nonce']})"
-                voided = self._void(conn, now, cur, tgt)
-                conn.execute("INSERT INTO generation_switches (ts, from_gen, from_hash, to_gen, to_hash, how, ref, by) "
-                             "VALUES (?,?,?,?,?,?,?,?)", (now, cur_n, cur.hash if cur else None, n, tgt.hash, how,
-                                                          ref, by))
-                actor = "root" if how != "amendment" else "constitution"
-                args = {"from_gen": cur_n, "from_hash": cur.hash if cur else None, "to_gen": n, "to_hash": tgt.hash,
-                        "how": how, "ref": ref, "voided": voided}
-                self.store.append_audit({
-                    "ts": now, "actor": actor, "subject": by or actor, "approver": None, "session_id": None,
-                    "target": "office", "tool": "generation.switch", "exposed_name": None,
-                    "arguments_json": canonical(args).decode(), "request_hash": tgt.hash,
-                    "policy_version": cur.hash if cur else None, "verdict": "allow", "reason": reason,
-                    "approval_id": None, "cap_amount": None, "case_id": amendment_id,
-                    "autonomous": int(autonomous)}, conn=conn)
-                event(conn, now, amendment_id or ref, "break_glass" if how == "break-glass" else "generation_switch",
-                      by, {**args, "reason": reason})
-                self._sweep(conn, now, tgt.hash)            # anything else filed against the old generation is stale
-                self.gens.flip(n)                           # last step in the transaction: the ruling is spent
+            state = {"flipped": False}
+            try:
+                args, reason, cur, tgt = self._switch_locked(now, key, n, cur_n, how, amendment_id, statement,
+                                                             root_sig, by, state)
+            except BaseException:
+                # the flip is the last statement inside the transaction; if the COMMIT itself fails after it,
+                # put `current` back, so no unrecorded generation stays in force
+                if state["flipped"]:
+                    self._unflip(cur_n)
+                raise
         loud = how != "amendment"                       # every use of the root key is loud
         _emit("switch", {**args, "reason": reason}, loud=loud)
         self._notify({"kind": "constitution", "event": how, **args, "reason": reason, "loud": loud})
@@ -481,6 +425,88 @@ class Constitution:
                 step["result"] = self.runner(step["argv"]) if step["argv"] else {"todo": "no reload command "
                                                                                            "configured"}
         return {**args, "reason": reason, "reload": plan}
+
+    def _switch_locked(self, now, key, n, cur_n, how, amendment_id, statement, root_sig, by, state):
+        cur = self.gens.verify(cur_n) if cur_n is not None else None
+        if cur is not None and how == "amendment":
+            self._check_drift(cur)
+        tgt = self.gens.load(n)                     # re-verified under the lock, right before the flip
+        if cur is not None and cur.hash == tgt.hash:
+            raise AmendError(f"generation {n} is already in force")
+        with self.store.transaction() as conn:
+            self._sweep(conn, now, cur.hash if cur else None)
+            autonomous, ref, reason = False, None, ""
+            if how == "genesis":
+                if cur is not None or n != 0:
+                    raise AmendError("genesis is the first switch, to generation 0, with nothing in force")
+                if conn.execute("SELECT 1 FROM generation_switches LIMIT 1").fetchone():
+                    raise AmendError("a generation was in force before: `current` is missing, so recover with "
+                                     "break-glass (the root key), never a second genesis")
+                ref, reason = tgt.hash, "genesis: generation 0, signed by the root key"
+            elif how == "amendment":
+                row = self._row(conn, amendment_id)
+                if row is None:
+                    raise AmendError("no such amendment")
+                if row["status"] != "granted":
+                    raise AmendError(f"amendment is {row['status']}, not granted")
+                body = json.loads(row["ruling_json"])
+                if not hmac.compare_digest(hmac.new(key, row["ruling_json"].encode(), hashlib.sha256).hexdigest(),
+                                           row["ruling_sig"] or ""):
+                    raise AmendError("the ruling's signature does not verify")
+                if body["to_hash"] != tgt.hash or body["to_gen"] != n:
+                    raise AmendError("the ruling is for another generation than this one")
+                if body["from_hash"] != (cur.hash if cur else None):
+                    raise AmendError("the ruling was made against another generation in force (stale)")
+                if now >= body["expires_at"]:
+                    raise AmendError("the ruling has expired")
+                if conn.execute("SELECT COUNT(*) FROM generation_switches").fetchone()[0] != body["switches"]:
+                    raise AmendError("the office has switched since this ruling (stale): a ruling is spent by "
+                                     "the first switch after it, even one back to the same generation")
+                if conn.execute("UPDATE amendments SET status='enacted', enacted_at=? WHERE amendment_id=? AND "
+                                "status='granted'", (now, amendment_id)).rowcount != 1:
+                    raise AmendError("the ruling has already been used")
+                autonomous = bool(body["autonomous"])
+                ref = amendment_id
+                reason = (f"amendment {amendment_id} ({body['kind']}): ayes {len(body['ayes'])}, quorum "
+                          f"{body['quorum']}" + (f", sovereign {body['sovereign_ayes']}/{body['sovereign_quorum']}"
+                                                 if body["sovereign_quorum"] else "") +
+                          (", autonomous: no human vote" if autonomous else ""))
+            else:
+                st = self._check_root(conn, now, statement, root_sig, cur, tgt)
+                ref = sha256(statement)
+                reason = f"BREAK-GLASS: the root key switched generation {cur_n} -> {n} (nonce {st['nonce']})"
+            voided = self._void(conn, now, cur, tgt)
+            conn.execute("INSERT INTO generation_switches (ts, from_gen, from_hash, to_gen, to_hash, how, ref, by) "
+                         "VALUES (?,?,?,?,?,?,?,?)", (now, cur_n, cur.hash if cur else None, n, tgt.hash, how,
+                                                      ref, by))
+            actor = "root" if how != "amendment" else "constitution"
+            args = {"from_gen": cur_n, "from_hash": cur.hash if cur else None, "to_gen": n, "to_hash": tgt.hash,
+                    "how": how, "ref": ref, "voided": voided}
+            self.store.append_audit({
+                "ts": now, "actor": actor, "subject": by or actor, "approver": None, "session_id": None,
+                "target": "office", "tool": "generation.switch", "exposed_name": None,
+                "arguments_json": canonical(args).decode(), "request_hash": tgt.hash,
+                "policy_version": cur.hash if cur else None, "verdict": "allow", "reason": reason,
+                "approval_id": None, "cap_amount": None, "case_id": amendment_id,
+                "autonomous": int(autonomous)}, conn=conn)
+            event(conn, now, amendment_id or ref, "break_glass" if how == "break-glass" else "generation_switch",
+                  by, {**args, "reason": reason})
+            self._sweep(conn, now, tgt.hash)            # anything else filed against the old generation is stale
+            state["flipped"] = True                     # (set first: putting back an unmoved link is harmless)
+            self.gens.flip(n)                           # last step in the transaction: the ruling is spent
+        return args, reason, cur, tgt
+
+    def _unflip(self, cur_n) -> None:
+        try:
+            if cur_n is None:
+                self.gens.clear_current()
+            else:
+                self.gens.flip(cur_n)
+            log.critical("a switch failed after `current` was flipped; it was put back to %s", cur_n)
+        except Exception as e:  # noqa: BLE001
+            log.critical("a switch failed after `current` was flipped, and putting it back failed too (%r): the "
+                         "generation in force is not on record; drift detection blocks amendments until "
+                         "break-glass", e)
 
     @staticmethod
     def _void(conn, now, cur: Generation | None, tgt: Generation) -> dict:

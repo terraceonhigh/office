@@ -113,9 +113,14 @@ def _constitution(a) -> Constitution:
     from gate.bench import read_key
     from gate.notify import webhook_notifier
     from gate.store import Store
+    import hmac
     if not a.db or not a.key:
         raise GenError("--db / OFFICE_GATE_DB and --key / OFFICE_GATE_KEY_FILE are required")
-    return Constitution(Store(Path(a.db)), _gens(a), lambda: read_key(a.key), notify=webhook_notifier())
+    gens = _gens(a)
+    if hmac.compare_digest(gens.key, read_key(a.key)):
+        raise GenError("the constitution key must not be the gate key: the gate holds its key, and must not be able "
+                       "to mint a generation")
+    return Constitution(Store(Path(a.db)), gens, lambda: read_key(a.key), notify=webhook_notifier())
 
 
 def _read_toml(path):
