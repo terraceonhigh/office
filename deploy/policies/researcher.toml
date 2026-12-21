@@ -1,0 +1,44 @@
+# Example seat policy (SPEC 3.3). Install as /etc/office/policies/<seat>.toml on the gate host.
+# Never mount this directory into a seat: a seat must not be able to edit its own policy.
+seat = "researcher"                  # must equal the seat JWT's sub
+sponsor = "alice@example.org"        # accountable human; the default subject
+approval_ttl_s = 3600                # how long a yes stays valid
+pending_ttl_s = 86400                # how long an unanswered request stays open
+
+[[tools]]
+target = "chat"
+name = "read_messages"
+mode = "allow"
+
+[[tools]]
+target = "chat"
+name = "send_message"
+mode = "gate"
+  [tools.args.channel]
+  allow = ["#lab", "#ops"]
+  [tools.args.text]
+  max_len = 4000
+
+[[tools]]
+target = "mail"
+name = "send"
+mode = "gate"
+strict_args = true
+  [tools.args.to]
+  allow_pattern = '^[a-z0-9._-]+@example\.org$'
+  max_len = 254
+  [tools.args.subject]
+  max_len = 200
+  [tools.args.body]
+  max_len = 20000
+
+[[tools]]
+target = "host"
+name = "shell"
+mode = "deny"                        # listed for clarity; an unlisted tool is denied too
+
+[[caps]]
+name = "chat-rate"
+tools = ["chat.send_message"]
+count_max = 20
+window_s = 3600

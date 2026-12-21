@@ -1,0 +1,22 @@
+# Egress allow-list proxy for seats (SPEC section 4). tinyproxy (GPL-2.0-or-later) runs as an unmodified image;
+# it is not linked with or distributed as part of Office. It sits on office-seats and on the default network.
+[Unit]
+Description=Office seat egress proxy (tinyproxy, domain allow-list)
+
+[Container]
+ContainerName=office-egress
+# [A] any tinyproxy image that reads /etc/tinyproxy/tinyproxy.conf; pin it by digest when deploying.
+Image=docker.io/vimagick/tinyproxy:latest
+Volume=/etc/office/egress/tinyproxy.conf:/etc/tinyproxy/tinyproxy.conf:ro,Z
+Volume=/etc/office/egress/allow.txt:/etc/tinyproxy/allow.txt:ro,Z
+Network=office-seats.network
+Network=podman
+ReadOnly=true
+DropCapability=ALL
+NoNewPrivileges=true
+
+[Service]
+Restart=always
+
+[Install]
+WantedBy=default.target

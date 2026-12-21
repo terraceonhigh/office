@@ -2,4 +2,6 @@ node_modules/
 __pycache__/
 *.pyc
 .venv/
+.cache/
+.pytest_cache/
 *.log

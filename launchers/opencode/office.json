@@ -1,0 +1,1 @@
+{"mcp": {"office": {"type": "local", "command": ["python3", "-m", "office_bash.server", "--seat-root", "/seat"], "enabled": true}}, "tools": {"*": false, "office_*": true}, "permission": {"edit": "deny", "bash": "deny", "webfetch": "deny"}}

@@ -1,0 +1,9 @@
+# Hosts seats may reach through office-egress. One anchored ERE per line; nothing else gets out.
+# Model APIs (keep only the engines you run):
+^api\.anthropic\.com$
+^api\.openai\.com$
+^chatgpt\.com$
+# [A] subscription login/refresh hosts, unverified:
+^auth\.openai\.com$
+^claude\.ai$
+# The gateway is reached directly on office-seats (NO_PROXY=office-gateway), not through this proxy.

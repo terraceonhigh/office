@@ -1,0 +1,627 @@
+# Office v1: build spec
+
+Status: spec, 21 Dec 2026. Source of scope: `docs/V1-SCOPE.md` (what we build) and `docs/DESIGN.md`
+(why). This file is the contract the four builders work to. `[A]` marks anything assumed and not
+verified; everything else was checked against upstream source or docs on 21 Dec 2026.
+
+The tests in `tests/` encode the invariants in section 7. They fail now, because the code doesn't
+exist yet. A component is done when its pytest command (section 8) passes.
+
+## 0. What was verified
+
+### 0.1 agentgateway: how the plugin hooks in
+
+Checked against `github.com/agentgateway/agentgateway` main at `a0979709` (20 Dec 2026) and the
+v1.8.1 release tag (1 Dec 2026). The same CEL fields, `mcpGuardrails` schema and `ext_mcp.proto`
+are present at v1.8.1.
+
+agentgateway has four relevant hooks. The plugin uses **`mcpGuardrails` with `kind: remote`**,
+whose wire protocol is `ExtMcp`:
+
+| Hook | Sees arguments? | Verdict |
+|---|---|---|
+| `mcpAuthorization` (CEL rules) | **No.** The docs say: "`mcp.tool.arguments` is not set when `mcpAuthorization` rules run". It does see `jwt.*`, `mcp.tool.name` and `mcp.tool.target`, and **denied tools are removed from `tools/list`**. | Use it for per-seat tool allow-lists. It is the first layer and the one that hides tools. |
+| `extAuthz` (HTTP or gRPC, under `mcp.policies`) | Not documented. Source: `MCPInfo::from_request` (`crates/agentgateway/src/proxy/httpproxy.rs:155`, `mcp/mod.rs:711`) captures arguments for HTTP-layer policies, but that is a code path, not a contract. [A] | Not used. Its default callout timeout is 2 s (`http/ext_authz.rs:577`). It only fires when `mcp.tool` resolves, so a name that fails to resolve would skip it. |
+| `mcpGuardrails` `kind: expression` (CEL on `mcp.params`) | Yes. | Not used for policy: it has no state, so it can't do caps or approvals. v1 config forbids `transform` processors, so nothing rewrites a call after the gate has hashed it. |
+| **`mcpGuardrails` `kind: remote` → `ExtMcp` gRPC** | **Yes: raw JSON-RPC `params` bytes**, exactly what is forwarded upstream. | **Used.** |
+
+What `ExtMcp` gives the plugin (`crates/protos/proto/ext_mcp.proto`,
+`crates/agentgateway/src/mcp/guardrails/{client.rs,mod.rs,phase.rs}`):
+
+- `CheckRequest(McpRequest)`. Fields:
+  - `service_names`: exactly one entry for `tools/call`;
+  - `method`;
+  - `mcp_request`: raw `params` JSON, i.e. `{name, arguments, _meta}`;
+  - `metadata_context`: a Struct whose fields are **CEL expressions set in the gateway config**, evaluated per request, e.g. `actor: jwt.sub`;
+  - `headers`: filtered.
+- Returns one of:
+  - `Pass`;
+  - `mutated`;
+  - `AuthorizationError{code, reason, mcp_error}`. `mcp_error` is an explicit JSON-RPC error payload that "overrides the code-derived default", so the client gets structured data back.
+- `CheckResponse(McpResponse)`, run on responses for the methods configured. `"*/list": response` is a supported pattern (a unit test in `guardrails/mod.rs`), so the plugin *could* filter `tools/list` results. v1 doesn't configure it (section 3.6).
+- **The tool name is the resolved upstream name.** `session.rs` sets `ctr.params.name = tn` before `authorize_with_ctx`. So the gate sees `(service_names[0], upstream_tool_name)`, not the multiplexed name the seat typed.
+- **`failureMode` defaults to `failClosed`** (`guardrails/mod.rs`, `enum FailureMode`, `#[default] FailClosed`). We still set it explicitly, and `deploy/check_config.py` requires it.
+- **A metadata CEL expression that fails is skipped, not fatal** (`client.rs` `build_metadata`, logged at debug level). The gate must therefore treat a missing `actor` as deny.
+- **The default timeout is 10 s** (`client.rs` `with_default_timeout`). Overriding it through `processors[].policies.http.requestTimeout` is [A]. The design doesn't depend on it, because the gate never holds a call (next point).
+- **Transport is gRPC only.** The processor schema has `host`/`service`/`backend` and no `protocol.http`. So the plugin's adapter needs `grpcio` (Apache-2.0) and `protobuf` (BSD-3-Clause). Both are confined to `gate/extmcp_server.py`; the decision core is stdlib.
+- `mutated` on a request is **not** re-checked by gateway RBAC (comment in the proto). The gate therefore never returns `mutated` for `tools/call`; it returns only `Pass` or `Error`. On a `tools/list` response it may return a filtered list.
+
+**Can the plugin hold a call while a human decides? No, not safely.** The gateway callout times
+out at 10 s, and harness MCP clients have their own per-call timeouts. So the design is
+**deny-pending plus client retry**:
+
+1. The gate records a pending approval.
+2. It answers immediately with `PERMISSION_DENIED`, carrying
+   `mcp_error = {code: -32001, message: "approval pending", data: {status: "pending", approval_id, request_hash, expires_at}}`.
+3. The `office` CLI inside the seat sees `status: pending`. It waits and re-submits the **identical**
+   call within the timeout the model set for its `office.bash` command.
+4. When the hash matches an approved, unexpired, unconsumed approval, the gate consumes it and
+   returns `Pass`. This happens atomically, in the same transaction as the audit row.
+
+The "hold" is therefore the client blocking, never an open gateway connection. This also keeps
+Phase 0's outage rule ("Seats say so and don't hang"). That the client receives `mcp_error`
+verbatim is per the proto comment; checking it end to end is a deploy smoke test [A].
+
+**Licence and size:**
+- agentgateway is **Apache-2.0**. It runs unmodified as a separate binary or container and is not vendored.
+- The release binary is `agentgateway-linux-amd64` v1.8.1, **100,952,616 bytes** (about 101 MB); `linux-arm64` is 92,431,200 bytes (GitHub release API, 21 Dec 2026).
+- We vendor only `ext_mcp.proto` (Apache-2.0). Its licence text and attribution go in `gate/_vendor/agentgateway/` and THIRD_PARTY.md.
+
+Doc URLs:
+- https://agentgateway.dev/docs/standalone/latest/documentation/configuration/security/authorization/mcp-authz/
+  (tools/list filtering; arguments not available in `mcpAuthorization`)
+- https://github.com/agentgateway/agentgateway/blob/v1.8.1/crates/protos/proto/ext_mcp.proto
+- https://github.com/agentgateway/agentgateway/blob/v1.8.1/schema/config.md (`mcp.policies.mcpGuardrails.*`)
+- https://github.com/agentgateway/agentgateway/blob/v1.8.1/schema/cel.md (`mcp.tool.arguments`, `mcp.params`, `jwt.*`)
+- https://github.com/agentgateway/agentgateway/tree/main/examples/mcp-guardrails/expression (processor syntax)
+
+**Fallback, if a smoke test shows `ExtMcp` unusable:** put the same `gate.core` behind a small
+streamable-HTTP MCP proxy between agentgateway and the tool servers. agentgateway keeps JWT and
+tool hiding; the proxy reads `actor` from a header that agentgateway sets from `jwt.sub`, and
+strips any client copy of it. No other component changes. This is not built in v1.
+
+### 0.2 FreeHand: what office.bash vendors
+
+Source: `github.com/microsoft/FreeHand` at `6c7f58f` (20 Dec 2026). MIT, © Microsoft Corporation.
+Read-only clone in `.cache/freehand`.
+
+- The bash tool is `Agent.tool_bash` in `src/freehand/runtime/agent.py` (lines 1589-1669), plus:
+  - `_tool_specs` (308-332);
+  - the `timeout_s` validation in `invalid_arguments` (384-397) and `tool_bash`: an integer from 1 to 86400 s, default `bash_timeout_s` = 120;
+  - `truncate_middle` (550-557, default 40,000 chars, full output kept on disk).
+- How it works: `Popen([bash, "-lc", cmd], cwd=workdir, stdout=file, stderr=STDOUT, stdin=DEVNULL, start_new_session=True, env=filtered)`. The whole process group gets `SIGKILL` on timeout. Output goes to a file; at most 4 MB is read back (2 MB head and 2 MB tail). The result ends in `[exit N, Ds]` or `[killed after Ts timeout]`.
+- **Detach is not a mechanism.** The tool description tells the model: "For a job that should keep running, start it detached and log to a file: `nohup CMD > LOG 2>&1 &` then read LOG later." That works because the command returns once bash exits; only a timeout triggers `killpg`. We keep exactly this. A jobs API would be YAGNI.
+- Whole files vendored unchanged: `src/freehand/runtime/shellenv.py` (env filter, 43 lines) and `src/freehand/safepath.py` (`check_within`, path confinement without following links).
+- **Not vendored:**
+  - the rest of `agent.py`: the model loop, prompt-cache keepalive in `_wait_command`/`_refresh_cache`, `tools_gate` snapshot wait, pre/post bash hooks, cancel lock, journal, meter;
+  - `providers.py`, `auth.py` and everything else.
+- **Optionally vendored, trimmed:** the `Http` and `Client` classes of `src/freehand/mcp.py` (stdlib streamable-HTTP MCP client), for the `office` CLI. Drop the `auth.home()` socket daemon and the `freehand.__version__` import.
+- Every vendored file keeps its header and gets a `# Vendored from microsoft/FreeHand@6c7f58f, MIT` line. `office_bash/_vendor/freehand/LICENSE` is a copy of upstream LICENSE.
+
+## 1. Components
+
+| Dir | Builds | New code |
+|---|---|---|
+| `office_bash/` | stdio MCP server exposing one tool `bash`; the `office` CLI (MCP client to the gateway) | about 300 lines plus vendored code |
+| `gate/` | policy, approvals, caps, audit (`gate.core`, stdlib); the `ExtMcp` gRPC adapter; approver CLI and webhook | about 500 lines |
+| `deploy/` | quadlet template, seat env example, egress proxy config, agentgateway example config, `check_config.py` | config plus about 100 lines |
+| `launchers/` | `office-launch` for Claude Code, Codex and opencode, built-in tools off, Office MCP only | shell plus JSON |
+
+Python 3.11+ (for `tomllib`). Stdlib everywhere except `gate/extmcp_server.py` (grpcio, protobuf).
+Tests use pytest only and make no network calls.
+
+## 2. office.bash (stdio MCP server)
+
+Module `office_bash.runtime`:
+
+```python
+class BashError(ValueError): ...           # bad input; nothing was run
+
+@dataclass
+class BashResult:
+    text: str              # combined stdout+stderr, middle-truncated to max_chars, plus the trailer line
+    exit_code: int | None  # None when killed
+    killed: bool           # True when the timeout fired
+    duration_s: float
+    output_path: Path      # full output on disk (under log_dir/outputs/)
+
+def run_bash(command: str, *, seat_root: Path, timeout_s: int | float | str | None = None,
+             cwd: str | None = None, log_dir: Path | None = None,
+             default_timeout_s: int = 120, max_chars: int = 40000,
+             env_policy: dict | None = None) -> BashResult
+```
+
+- **Timeout:** `timeout_s` is set by the model per call, defaulting to `default_timeout_s`. It must be an integer from 1 to 86400 (FreeHand's rule); anything else raises `BashError` and nothing runs. When it expires, the whole process group is killed, `killed=True`, and the trailer is `[killed after {t}s timeout]`.
+- **Detach:** as in FreeHand, `nohup CMD > LOG 2>&1 &` returns at once and the job survives. The tool description says so, verbatim from FreeHand.
+- **cwd confinement:**
+  - `seat_root` is resolved with `realpath`. The default cwd is `seat_root/workspace` if it exists, otherwise `seat_root`.
+  - A `cwd` argument is resolved relative to `seat_root` and must pass `safepath.check_within(seat_root, path, allow_root=True)` (no `..`, no symlinked directories on the way). Note that `check_within` does not follow the *last* name.
+  - In addition, `os.path.realpath(path)` must equal `realpath(seat_root)` or start with `realpath(seat_root) + os.sep`, and it must be an existing directory. This catches a final-component symlink.
+  - If any of these checks fails, `BashError` is raised and nothing runs.
+  - This is a starting point, not a wall: `cd /` still works inside the command. The container mounts are the wall (section 6).
+- **Env:** `shellenv.filter_env(os.environ, policy)`. The default policy is `{"inherit": "all", "ignore_default_excludes": False, "exclude": ["*JWT*", "OFFICE_SEAT_JWT*"]}`, so `*KEY*`, `*SECRET*`, `*TOKEN*` and `*JWT*` are dropped. This prevents accidental exposure only; it is not a boundary.
+- **Log:** one JSON line per command, appended to `log_dir/commands.jsonl` with fields `{ts, command, cwd, timeout_s, exit_code, killed, duration_s, output_path}`. `log_dir` defaults to `seat_root/scratch/office-bash`. If the log can't be written, the command still runs and the result says so: the gateway audit is the record of authority, and this log is the record of work.
+
+Module `office_bash.server`: newline-delimited JSON-RPC 2.0 over stdio (MCP stdio transport).
+
+```python
+class Server:
+    def __init__(self, seat_root: Path, log_dir: Path | None = None, default_timeout_s: int = 120): ...
+    def handle(self, message: dict) -> dict | None   # None for notifications
+def main() -> int                                   # `python -m office_bash.server --seat-root /seat`
+```
+
+- `initialize` returns `protocolVersion` (echoes the client's if it is in `{"2025-06-18", "2025-03-26", "2024-11-05"}`, else `"2025-06-18"`), `capabilities: {tools: {}}` and `serverInfo: {name: "office", version}`.
+- `tools/list` returns exactly one tool:
+
+```json
+{"name": "bash",
+ "description": "Run a bash command (bash -lc) in the seat folder. Returns combined stdout+stderr and the exit code; the process group is killed after timeout_s seconds (default 120). For a job that should keep running, start it detached and log to a file: nohup CMD > LOG 2>&1 &  then read LOG later. `office` on PATH reaches the gateway: office tools; office call TOOL --args JSON [--wait S].",
+ "inputSchema": {"type": "object",
+   "properties": {"command": {"type": "string"},
+                  "timeout_s": {"type": "integer", "minimum": 1, "maximum": 86400,
+                                "description": "seconds before the command is killed"},
+                  "cwd": {"type": "string", "description": "directory under the seat folder"}},
+   "required": ["command"], "additionalProperties": false}}
+```
+
+- `tools/call` with `name == "bash"`:
+  - returns `{content: [{type: "text", text}], isError: killed or exit_code != 0}`;
+  - a `BashError` becomes `isError: true` with the message, and nothing runs;
+  - an unknown tool name gets JSON-RPC error `-32602`;
+  - an unknown method gets `-32601`.
+- `ping` returns `{}`. Commands run one at a time, in order.
+
+`office` CLI (`office_bash/cli.py`, installed as `office` on PATH): a thin MCP streamable-HTTP client
+to the gateway.
+
+- Environment:
+  - `OFFICE_GATEWAY_URL`;
+  - `OFFICE_SEAT_JWT_FILE`, a file holding the seat JWT and readable by the seat user. The JWT is not in the env (see the risks).
+- Commands:
+  - `office tools [--json]` lists the tools this seat can see.
+  - `office call TOOL --args JSON [--wait SECONDS] [--poll SECONDS]` runs `tools/call`. On an error whose `data.status == "pending"` it prints `pending approval <id> (hash <h>)` to stderr. It then re-submits the identical call every `--poll` seconds (default 5) until it is allowed, denied, or `--wait` runs out (default 0, which means don't wait).
+- Exit codes:
+
+  | Code | Meaning |
+  |---|---|
+  | 0 | Result printed |
+  | 1 | Tool returned `isError` |
+  | 2 | Denied |
+  | 3 | Still pending when `--wait` ran out |
+  | 4 | Gateway unreachable or bad response |
+
+- Every network call has a 10 s connect timeout and a total of `--wait` + 30 s. It never prompts.
+- Testable seam (no network):
+
+  ```python
+  def call_until_settled(send: Callable[[str, dict], dict], tool: str, arguments: dict, *,
+                         wait_s: float, poll_s: float = 5,
+                         sleep: Callable[[float], None] = time.sleep,
+                         clock: Callable[[], float] = time.monotonic) -> int
+  ```
+
+  - `send(tool, arguments)` returns the JSON-RPC response object (`{"result": ...}` or `{"error": ...}`), or raises when the transport fails.
+  - The same `arguments` object is re-sent unchanged, so its canonical bytes are identical each time.
+  - Exit codes as above:
+    - `error.data.status == "pending"`: wait `poll_s` and retry while `clock() + poll_s <= start + wait_s`; otherwise 3;
+    - any other `error`: 2;
+    - `result.isError`: 1;
+    - `result`: 0;
+    - an exception or a malformed reply: 4.
+- In the seat image, `office` lives in `/usr/local/bin`. Debian's `/etc/profile` resets `PATH` in `bash -l`, so a venv bin directory would vanish.
+
+## 3. gate: the decision API
+
+Package `gate`; stdlib only in `gate.core`, `gate.policy`, `gate.store`.
+
+### 3.1 Request and decision
+
+```python
+@dataclass(frozen=True)
+class CallRequest:
+    actor: str | None          # verified seat id = jwt.sub, from gateway metadata only
+    subject: str | None        # on whose authority: jwt claim `office_subject`; None -> policy.sponsor
+    target: str                # service_names[0] (upstream MCP target)
+    tool: str                  # upstream tool name (post-resolution)
+    arguments: dict            # tools/call params.arguments ({} if absent)
+    session_id: str | None = None
+    exposed_name: str | None = None   # the name the seat saw, for the approver's view only
+
+@dataclass(frozen=True)
+class Decision:
+    verdict: str               # "allow" | "deny" | "pending"
+    reason: str
+    request_hash: str | None
+    policy_version: str | None
+    approval_id: str | None = None
+    audit_id: int | None = None
+    @property
+    def allowed(self) -> bool: return self.verdict == "allow"
+
+def canonical_json(obj) -> bytes      # json.dumps(obj, sort_keys=True, separators=(",", ":"),
+                                      #            ensure_ascii=False, allow_nan=False).encode()
+def request_hash(actor, subject, target, tool, arguments) -> str
+    # sha256 hex of canonical_json({"actor":..,"subject":..,"target":..,"tool":..,"arguments":..})
+```
+
+### 3.2 The Gate
+
+```python
+class Gate:
+    def __init__(self, policies: PolicySource, store: Store, *,
+                 clock: Callable[[], float] = time.time,
+                 notify: Callable[[dict], None] | None = None): ...
+    def decide(self, req: CallRequest) -> Decision
+    def filter_tools(self, actor: str | None, target: str, tools: list[dict]) -> list[dict]
+    def approve(self, approval_id: str, approver: str, ttl_s: float | None = None) -> dict
+    def reject(self, approval_id: str, approver: str, reason: str = "") -> dict
+
+class PolicySource(Protocol):
+    def get(self, actor: str) -> Policy | None    # current policy for that seat, or None
+class DirPolicySource:                              # policies/<seat>.toml, read and hashed on EVERY get()
+    def __init__(self, directory: Path): ...          #   (files are tiny; no mtime cache, so no missed edits)
+                                                      # seat ids must match ^[a-z0-9][a-z0-9-]{0,62}$ (else None)
+class StaticPolicySource:                           # tests: mapping seat -> Policy; .set(seat, policy)
+    def __init__(self, policies: dict[str, Policy]): ...   # plain class, no __slots__ (tests patch .get)
+```
+
+`decide`, in this order. The first failing step decides; **every exception at every step means
+deny** with reason `fail-closed: <ExcClass>`.
+
+1. **Actor:** `actor` missing or empty: deny `no actor`.
+2. **Policy:** `policies.get(actor)` is None, or `policy.seat != actor`: deny `no policy`.
+3. **Subject:** `subject = req.subject or policy.sponsor`. Never read from `arguments`.
+4. **Tool rule:**
+   - `rule = policy.tool(target, tool)`. If there is no rule, or `rule.mode == "deny"`: deny `tool not allowed`.
+   - `arguments` must be a dict; otherwise deny `bad arguments`.
+5. **Argument checks:** run `rule.args` (section 3.4). Any failure: deny `argument <name>: <why>`.
+6. **Hash and version:** compute `h = request_hash(...)`, and `v = policy.version`.
+7. **One transaction** (`BEGIN IMMEDIATE` on the store):
+   1. **Caps:** for each cap in `policy.caps` that matches `(target, tool)`, sum the audit rows with `verdict = 'allow'` for this actor (**any session**) inside the cap's window, and add this call's contribution. If that exceeds the cap: deny `cap <name> exceeded`.
+   2. **Allow mode:** if `rule.mode == "allow"`, the verdict is allow.
+   3. **Gate mode** (`rule.mode == "gate"`). First void every approval for this actor whose `policy_version != v` and whose status is pending or approved (`status = 'void'`). Then look up the approval for `(h, v)` whose status is pending or approved:
+      - approved, and `expires_at <= now`: mark it `expired`; deny `approval expired`.
+      - approved and unexpired: `UPDATE approvals SET status='consumed', consumed_at=? WHERE approval_id=? AND status='approved'`. It must report **rowcount == 1**, or the verdict is deny `approval already used`. Otherwise the verdict is allow, with `approver` taken from the approval.
+      - pending and unexpired: the verdict is pending (same `approval_id`, no new notification).
+      - pending and expired: mark it `expired`; create a new pending approval.
+      - no approval: insert a pending approval, with `expires_at = now + policy.pending_ttl_s`; the verdict is pending.
+   4. **Audit:** append the audit row (section 3.5) for every verdict, inside the same transaction.
+   5. **Commit.** If the commit or the audit insert fails, roll back and deny `fail-closed`.
+8. **Notify:** after commit, for a *new* pending approval, call `notify(approval_view)`. A notify failure is logged and changes nothing: the approval stays pending.
+
+Denials from steps 1 to 5 are also audited (best effort, own transaction). If that audit write
+fails, the verdict is still deny.
+
+`approve(approval_id, approver, ttl_s)`:
+- The approval must be `pending` and unexpired, and `approver` must be non-empty and **not equal to the approval's actor** (a seat can't approve itself). Otherwise `ValueError`.
+- It then sets `status = 'approved'`, `approver`, `decided_at = now` and `expires_at = now + (ttl_s or policy.approval_ttl_s)`.
+- `reject` sets `status = 'rejected'`. A later identical call gets a new pending approval.
+
+`filter_tools(actor, target, tools)` keeps only entries whose `name` has a rule with mode `allow`
+or `gate` for `(target, name)`. When the multiplexed name is `<target>_<name>` (verified at integration: agentgateway `mcp/handler.rs` `DELIMITER = "_"`, split on the first `_` in `mcp/mod.rs` `mcp_request_name`; deploy sets `prefixMode: always` and refuses target names containing `_`) the prefix is
+stripped before matching. With no actor or no policy it returns `[]`.
+
+### 3.3 Policy file (one per seat), `policies/<seat>.toml`
+
+```toml
+seat = "researcher"                  # must equal jwt.sub
+sponsor = "alice@example.org"        # accountable human; default subject
+approval_ttl_s = 3600                # how long a yes stays valid (default 3600)
+pending_ttl_s = 86400                # how long an unanswered request stays open (default 86400)
+
+[[tools]]
+target = "chat"
+name = "send_message"
+mode = "gate"                        # "allow" | "gate" | "deny"; a tool with no entry is denied
+  [tools.args.channel]
+  allow = ["#lab", "#ops"]           # value must equal one of these
+  [tools.args.text]
+  max_len = 4000
+
+[[tools]]
+target = "mail"
+name = "send"
+mode = "gate"
+  [tools.args.to]
+  allow_pattern = '^[a-z0-9._-]+@example\.org$'   # re.fullmatch; for a list value, every element must match
+
+[[tools]]
+target = "pay"
+name = "create_payment"
+mode = "gate"
+  [tools.args.amount]
+  type = "number"
+  min = 0
+  max = 50
+
+[[caps]]
+name = "daily-spend"
+tools = ["pay.create_payment"]       # "target.tool"; "*" = every tool
+sum_arg = "amount"                   # sum this argument over allowed calls
+max = 50
+window_s = 86400
+
+[[caps]]
+name = "chat-rate"
+tools = ["chat.send_message"]
+count_max = 20                       # count allowed calls
+window_s = 3600
+```
+
+- `Policy.load(path)` uses `tomllib`, and `version = sha256(file bytes)`. `Policy.from_dict(d)` computes `version = sha256(canonical_json(d))`.
+- Validation is strict. Unknown keys, a bad `mode`, a bad regex, or a cap with neither or both of `sum_arg` and `count_max` raise `PolicyError`. The source then treats the seat as having no policy, which means deny.
+- Argument constraint keys:
+
+  | Key | Rule |
+  |---|---|
+  | `allow` | list of exact scalar values; the whole value is compared, so a list or dict value never matches |
+  | `allow_pattern` | regex, matched with `re.fullmatch` |
+  | `type` | `"string"`, `"number"`, `"integer"`, `"boolean"`; `bool` is not a number |
+  | `min`, `max` | numeric bounds |
+  | `max_len` | string length |
+  | `required` | default `true` |
+
+- If an argument has a constraint and is missing while `required` is true: deny. A string or number that doesn't match: deny.
+- `strict_args = true` on a tool denies argument keys that have no constraint.
+- A `sum_arg` value that is missing or not a number, on a call the cap covers: deny.
+- `tools.args.*` constraints and caps apply to `allow` and `gate` mode alike.
+- A seat **can't edit its own policy**: the policy directory is not mounted in any seat (section 6).
+
+### 3.4 Approvals store (SQLite, WAL, `busy_timeout = 2000`)
+
+```sql
+CREATE TABLE approvals (
+  approval_id     TEXT PRIMARY KEY,          -- uuid4 hex
+  request_hash    TEXT NOT NULL,
+  policy_version  TEXT NOT NULL,
+  actor           TEXT NOT NULL,
+  subject         TEXT NOT NULL,
+  target          TEXT NOT NULL,
+  tool            TEXT NOT NULL,
+  exposed_name    TEXT,
+  arguments_json  TEXT NOT NULL,             -- canonical_json(arguments)
+  status          TEXT NOT NULL CHECK (status IN
+                    ('pending','approved','rejected','consumed','expired','void')),
+  created_at      REAL NOT NULL,
+  expires_at      REAL NOT NULL,             -- pending: answer-by; approved: use-by
+  decided_at      REAL,
+  approver        TEXT,
+  consumed_at     REAL,
+  reason          TEXT
+);
+CREATE UNIQUE INDEX approvals_open ON approvals(request_hash, policy_version)
+  WHERE status IN ('pending','approved');
+```
+
+`Store` API, which the tests use:
+
+```python
+class StoreUnavailable(RuntimeError): ...
+class Store:
+    def __init__(self, path: Path): ...              # creates schema; raises StoreUnavailable
+    def close(self) -> None
+    def approval(self, approval_id: str) -> dict | None
+    def approvals(self, actor: str | None = None, status: str | None = None) -> list[dict]
+    def audit(self, actor: str | None = None) -> list[dict]   # oldest first
+    def append_audit(self, row: dict, *, conn=None) -> int    # used by Gate inside its transaction
+    def transaction(self) -> ContextManager[sqlite3.Connection]  # BEGIN IMMEDIATE ... COMMIT/ROLLBACK
+```
+
+The approvals and audit tables may share one database file. After `close()`, every method raises.
+`Gate.decide` turns that into deny.
+
+`Store` must be safe to use from several threads, and from several `Store` objects or processes
+on the same file. Use one connection per call, or a lock around one connection opened with
+`check_same_thread=False`. The consume step relies on `BEGIN IMMEDIATE` plus the
+`rowcount == 1` check.
+
+### 3.5 Audit record (`audit` table; also emitted as one JSON line to stderr for OTel/syslog)
+
+```sql
+CREATE TABLE audit (
+  audit_id        INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts              REAL NOT NULL,
+  actor           TEXT,          -- which seat (jwt.sub); NULL only on "no actor" denials
+  subject         TEXT,          -- on whose authority (jwt office_subject, else policy sponsor)
+  approver        TEXT,          -- who said yes, for calls allowed by an approval; else NULL
+  session_id      TEXT,
+  target          TEXT,
+  tool            TEXT,
+  exposed_name    TEXT,
+  arguments_json  TEXT,          -- canonical JSON
+  request_hash    TEXT,
+  policy_version  TEXT,
+  verdict         TEXT NOT NULL CHECK (verdict IN ('allow','deny','pending')),
+  reason          TEXT NOT NULL,
+  approval_id     TEXT,
+  cap_amount      REAL           -- this call's contribution to sum caps (NULL if none)
+);
+CREATE INDEX audit_actor_ts ON audit(actor, ts);
+```
+
+The audit table is append-only. The Store exposes no update or delete. Retention and export
+belong to the host.
+
+### 3.6 ExtMcp adapter (`gate/extmcp_server.py`, gRPC; not imported by the tests)
+
+- Listens on `127.0.0.1:9070` (or a unix socket); never on a seat-reachable address.
+- `CheckRequest`:
+  - Only `method == "tools/call"` is decided. `actor = metadata_context["actor"]`, `subject = metadata_context.get("subject")`, `session_id = metadata_context.get("session")`.
+  - `len(service_names) != 1`, or `mcp_request` that isn't a JSON object with a string `name`: deny.
+  - A method other than `tools/call` (if it is ever configured): `Pass` only for `initialize`, `ping`, `notifications/*` and `*/list`; otherwise deny.
+- `CheckResponse` is **not configured in v1**. `mcpAuthorization` hides denied tools natively, and filtering a list depends on the multiplexed-name prefix form (now verified, see 3.2); if that were ever wrong, the seat would see no tools at all. `Gate.filter_tools` exists for the fallback proxy (section 0.1) and for the tests.
+- Verdict mapping:
+
+  | Verdict | Response |
+  |---|---|
+  | allow | `Pass{}` |
+  | deny | `AuthorizationError{code: PERMISSION_DENIED, reason, mcp_error: {"code": -32003, "message": reason, "data": {"status": "denied", "request_hash"}}}` |
+  | pending | `AuthorizationError{code: PERMISSION_DENIED, reason: "approval pending", mcp_error: {"code": -32001, "message": "approval pending", "data": {"status": "pending", "approval_id", "request_hash", "expires_at"}}}` |
+  | cap exceeded | `RESOURCE_EXHAUSTED`, `status: "denied"` |
+
+- Any exception in the handler returns `PERMISSION_DENIED` (fail closed). The gateway's `failClosed` covers the case where the gate is down.
+- The proto is vendored at `gate/_vendor/agentgateway/ext_mcp.proto`. Stubs are generated at build time with `grpcio-tools` (Apache-2.0); they are not committed.
+- Approver surface:
+  - `gate/approve_cli.py`: `office-gate list|show|approve|reject` on the gate host.
+  - `notify` = POST JSON to `OFFICE_APPROVAL_WEBHOOK`, with a 5 s timeout. The body is the approval row plus `exposed_name`. Chat adapters consume it.
+  - Approving from chat means the adapter calls the approver CLI or a localhost HTTP endpoint with an approver token. No seat network can reach that endpoint.
+
+## 4. deploy
+
+- **`deploy/quadlet/seat@.container`** (Podman quadlet template; `%i` = seat id):
+  - `ContainerName=seat-%i`: Podman enforces one copy per host.
+  - `EnvironmentFile=/etc/office/seats/%i.env`.
+  - `Volume=/srv/office/seats/%i:/seat:Z`: the only writable mount.
+  - `Volume=/etc/office/seats/%i.jwt:/run/office/seat.jwt:ro,Z`.
+  - `ReadOnly=true`, `Tmpfs=/tmp`.
+  - `Network=office-seats.network`: `Internal=true`, so there's no route out except the proxy.
+  - `Environment=HTTPS_PROXY=http://office-egress:8888 HTTP_PROXY=... NO_PROXY=office-gateway`.
+  - `DropCapability=ALL`, `NoNewPrivileges=true`, `PidsLimit=512`, `Memory=4g`.
+  - `Restart=always`.
+  - `Exec=office-launch idle`: the container waits; jobs are `podman exec seat-X office-launch run "<prompt>"`.
+- **`deploy/quadlet/office-seats.network`**: `Internal=true`.
+- **`deploy/quadlet/office-egress.container`**: tinyproxy (GPL-2.0, unmodified image, not linked or vendored). It sits on both `office-seats` and the default network.
+- **`deploy/egress/tinyproxy.conf`** plus `deploy/egress/allow.txt`:
+  - `FilterDefaultDeny Yes`, `FilterType ere`, `ConnectPort 443`.
+  - One anchored host regex per line: the model API hosts (`^api\.anthropic\.com$`, `^api\.openai\.com$`, `^chatgpt\.com$`, `^auth\.openai\.com$` [A], `^claude\.ai$` [A]) and the gateway.
+- **`deploy/seat.env.example`**: see section 5.
+- **`deploy/policies/*.toml`**: at least one example seat policy in section 3.3 format. The example gateway config must pass `check` against these files.
+- **`deploy/agentgateway/config.example.json`** (JSON, which is valid YAML):
+  - `mcp.port`;
+  - `mcp.policies.jwtAuth` with `mode: "strict"` (agentgateway's default is `optional`, `http/jwt.rs`), `issuer: "office"`, `audiences: ["office-gateway"]` and `jwks.file`;
+  - `mcp.policies.mcpAuthorization.rules`, one rule per (seat, target), in exactly this form: `jwt.sub == "<seat>" && mcp.tool.target == "<target>" && mcp.tool.name in ["a", "b"]`;
+  - `mcp.policies.mcpGuardrails.processors` holding exactly one processor:
+    ```json
+    {"kind": "remote", "host": "127.0.0.1:9070", "failureMode": "failClosed",
+     "methods": {"tools/call": "request"},
+     "metadata": {"actor": "jwt.sub", "subject": "jwt.office_subject"}}
+    ```
+  - `mcp.targets`;
+  - an OTel endpoint: `config.tracing.otlpEndpoint` (schema/config.md, verified at integration).
+- **`deploy/check_config.py`** (stdlib; `deploy/__init__.py` makes it importable):
+  - `cel_rules(policies: dict[str, Policy]) -> list[str]` renders the rule list above: tools with mode allow or gate, sorted, one rule per (seat, target).
+  - `check(config: dict, policies: dict[str, Policy]) -> list[str]` returns problems, an empty list if none. It checks that:
+    - `jwtAuth` is present;
+    - the `mcpAuthorization.rules` set equals `cel_rules(policies)`, so a forbidden tool can't be allowed;
+    - exactly one remote guardrail processor exists, with `failureMode == "failClosed"`, `methods["tools/call"]` including the request phase, and `metadata.actor == "jwt.sub"`;
+    - no processor of kind `expression` has `transform`;
+    - no guardrail has `failOpen`.
+  - CLI: `python -m deploy.check_config CONFIG.json POLICY_DIR`, exit 1 on problems. This is v1's `office policy check`.
+- Freezing a seat: delete or rotate its JWT (`/etc/office/seats/<seat>.jwt`) and its JWKS entry, then reload the gateway. That's one documented line in the README; there is no command.
+
+## 5. Seat env file (`/etc/office/seats/<seat>.env`; example in `deploy/seat.env.example`)
+
+Podman env files do not strip inline comments, so the real file (`deploy/seat.env.example`) keeps each
+comment on its own line; the block below is annotated for reading only.
+
+```sh
+OFFICE_SEAT=researcher                 # must equal the JWT sub
+OFFICE_ENGINE=codex                    # claude | codex | opencode
+OFFICE_MODEL=gpt-6.3-astra             # passed to the harness as-is
+OFFICE_EFFORT=medium                   # optional; codex model_reasoning_effort, claude --effort if supported [A]
+OFFICE_GATEWAY_URL=http://office-gateway:3000/mcp
+OFFICE_SEAT_JWT_FILE=/run/office/seat.jwt
+OFFICE_SEAT_ROOT=/seat
+OFFICE_BASH_TIMEOUT_S=120              # default timeout when the model sets none
+# API-key engines only (subscription engines log in once into /seat/home):
+# ANTHROPIC_API_KEY= / OPENAI_API_KEY=
+```
+
+The seat folder is `/seat`, holding `brief.md`, `handover.md`, `memory/`, `workspace/`, `scratch/`
+and `home/` (`HOME=/seat/home`, which holds the harness login and sessions).
+
+## 6. launchers
+
+`launchers/office-launch` (POSIX sh). Subcommands:
+- `argv`: print the harness argv as JSON on one line and exit (used by the tests);
+- `run PROMPT`: exec that argv headless, with PROMPT as the task;
+- `idle`: `exec sleep infinity`.
+
+It reads the section 5 env. Missing `OFFICE_ENGINE`, `OFFICE_SEAT_ROOT` or `OFFICE_MODEL`, or an
+unknown engine: exit 2 with a message. The Office MCP server command is always
+`python3 -m office_bash.server --seat-root $OFFICE_SEAT_ROOT`.
+
+**claude** (flags checked against `claude --help`, v2.1.353):
+
+```
+claude -p --model $OFFICE_MODEL --tools "" --strict-mcp-config
+       --mcp-config $LAUNCHERS/mcp/claude-office.json
+       --allowedTools mcp__office__bash --permission-mode dontAsk PROMPT
+```
+
+- `--tools ""` turns off all built-in tools.
+- `--strict-mcp-config` ignores every MCP source except the file.
+- `dontAsk` with the allow-list means no in-harness prompts and nothing else runs.
+- `claude-office.json` = `{"mcpServers": {"office": {"command": "python3", "args": ["-m", "office_bash.server", "--seat-root", "/seat"]}}}`.
+
+**codex** (verified on 0.172.0 per V1-SCOPE):
+
+```
+codex exec -m $OFFICE_MODEL -s read-only
+      -c 'mcp_servers.office.command="python3"'
+      -c 'mcp_servers.office.args=["-m","office_bash.server","--seat-root","/seat"]'
+      -c 'mcp_servers.office.default_tools_approval_mode="approve"'
+      [-c model_reasoning_effort="$OFFICE_EFFORT"] PROMPT
+```
+
+- `CODEX_HOME=/seat/home/.codex`, a dedicated home with no other `mcp_servers`.
+- `-s read-only` blocks `apply_patch` and shell writes. The Office MCP server is not confined by Codex's sandbox, by design.
+
+**opencode** [A], not installed here. Check against opencode docs at build time:
+- `OPENCODE_CONFIG=$LAUNCHERS/opencode/office.json` with `{"mcp": {"office": {"type": "local", "command": [...], "enabled": true}}, "tools": {"*": false, "office_*": true}, "permission": {"edit": "deny", "bash": "deny", "webfetch": "deny"}}`;
+- then `opencode run -m $OFFICE_MODEL PROMPT`.
+
+## 7. Security invariants (each has a test)
+
+1. **Default deny.**
+   - A tool with no rule, or with `mode = "deny"`, is denied.
+   - It is absent from `filter_tools`, and from the gateway's `mcpAuthorization` rules (`check_config`).
+2. **Approval is bound to the exact request.**
+   - Approvals are keyed on `request_hash` (actor, subject, target, upstream tool and canonical arguments) and on `policy_version`.
+   - Changing any argument after a yes produces a different hash, so the call is not allowed; it gets a new pending approval, and the old approval is untouched.
+3. **Consumed once.** An approved call runs exactly once. The approval moves `approved → consumed` atomically (`rowcount == 1`), and a second identical call is not allowed, even from another `Gate` or process on the same DB.
+4. **Expiry.** An approved approval past `expires_at` is denied and marked `expired`.
+5. **Policy change voids.** Any change in the seat's policy version marks that seat's open approvals `void`, and the call is not allowed.
+6. **Caps are global per seat.** Sum and count caps are computed from the audit table over all sessions inside the window. The audit row is written in the same transaction as the cap check, so concurrent calls can't both pass.
+7. **Fail closed.** If the policy, store or audit can't be read or written, the verdict is deny. Specifically: store closed or unavailable, `append_audit` raising, policy parse error, a missing actor, or any exception. The gateway processor is `failClosed`.
+8. **Argument allow-lists.** `allow`, `allow_pattern`, `type`, `min`, `max`, `max_len` and `strict_args` are enforced. A constrained argument that is missing is denied.
+9. **Identity.**
+   - `actor` comes only from gateway metadata (`jwt.sub`), and `subject` only from a JWT claim or the policy sponsor.
+   - Neither is ever read from tool arguments.
+   - Both are recorded on every audit row, with `approver` for approval-allowed calls.
+   - A seat can't approve its own request.
+10. **No in-harness review, no other tools.**
+    - Launchers turn off built-in tools and load only the Office MCP.
+    - Codex runs `-s read-only` with `default_tools_approval_mode="approve"`.
+11. **office.bash bounds.**
+    - Timeouts are set by the model, from 1 to 86400 s, and kill the process group.
+    - Detach is `nohup … &`.
+    - The cwd starts in the seat folder; a `cwd` outside it is rejected before anything runs.
+    - Every command is logged.
+12. **Walls are the boundary.** In-seat measures (cwd, env filter) are conveniences. The boundary is:
+    - the container: one writable mount, a read-only root, no capabilities, an internal network;
+    - the egress allow-list;
+    - the JWT-scoped gateway.
+
+    Secrets for tool servers never enter a seat.
+
+## 8. Tests and per-component commands
+
+Run from the repo root as `(ulimit -c 0; ulimit -v 4000000; timeout 600 nice -n 10 .venv/bin/python -m pytest -q tests/...)`.
+
+| Component | Tests |
+|---|---|
+| office_bash | `tests/test_office_bash.py` |
+| gate | `tests/test_gate_policy.py tests/test_gate_approvals.py tests/test_gate_caps_audit.py` |
+| deploy | `tests/test_deploy.py` (needs `gate.policy` for `Policy.from_dict`) |
+| launchers | `tests/test_launchers.py` |
+
+## 9. Open risks
+
+See the structured result; the main ones:
+- the `mcp_error` passthrough is unverified end to end;
+- the multiplexed-name prefix form is unverified;
+- the seat can read its own JWT;
+- the opencode flags are unverified;
+- the grpcio dependency.

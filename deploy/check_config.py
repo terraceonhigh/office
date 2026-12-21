@@ -1,0 +1,183 @@
+"""`office policy check` for v1: an agentgateway config must keep every seat's forbidden tools forbidden and the
+gate fail-closed (SPEC section 4, invariants 1, 7, 9). Stdlib only.
+
+    python -m deploy.check_config CONFIG.json POLICY_DIR      # exit 0 if clean, 1 on problems (printed), 2 usage
+
+check() returns a list of problems; empty means the config passed. It is deliberately strict: anything it does
+not recognise as safe is a problem, because a missed problem here means a seat can reach a tool it shouldn't.
+
+Checked against agentgateway main a0979709 / v1.8.1 (schema/config.md, crates/agentgateway/src/mcp/*):
+- jwtAuth.mode defaults to `optional` (http/jwt.rs), so `strict` is required explicitly.
+- With several targets, exposed tool names are `<target>_<tool>` split on the FIRST `_` (mcp/handler.rs DELIMITER,
+  mcp/mod.rs mcp_request_name), so a target name containing `_` would be unreachable or mis-resolved: refused.
+- `prefixMode: never` with several targets leaves `mcp.tool.target` empty at authorization time, so every rule
+  below would deny: it fails closed but breaks every seat, so it is refused too.
+"""
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+from gate.policy import Policy, PolicyError
+
+GATE_HOST = "127.0.0.1:9070"
+
+
+def _q(s: str) -> str:
+    return json.dumps(s, ensure_ascii=False)        # a CEL string literal (JSON escaping is valid CEL escaping)
+
+
+def cel_rules(policies: dict) -> list[str]:
+    """One mcpAuthorization rule per (seat, target): the tools with mode allow or gate, sorted. Deny/unlisted are absent."""
+    rules = []
+    for seat in sorted(policies):
+        pol = policies[seat]
+        by_target: dict[str, set] = {}
+        for r in pol.tools:
+            if r.mode in ("allow", "gate"):
+                by_target.setdefault(r.target, set()).add(r.name)
+        for target in sorted(by_target):
+            names = ", ".join(_q(n) for n in sorted(by_target[target]))
+            rules.append(f"jwt.sub == {_q(pol.seat)} && mcp.tool.target == {_q(target)} && mcp.tool.name in [{names}]")
+    return rules
+
+
+def _get(d, *path):
+    for k in path:
+        if not isinstance(d, dict) or k not in d:
+            return None
+        d = d[k]
+    return d
+
+
+def check(config: dict, policies: dict) -> list[str]:
+    problems: list[str] = []
+    try:
+        _check(config, policies, problems)
+    except Exception as e:  # noqa: BLE001 - a config the checker can't read is not a safe config
+        problems.append(f"config unreadable: {type(e).__name__}: {e}")
+    return problems
+
+
+def _check(config, policies, problems: list[str]) -> None:
+    for seat, pol in policies.items():
+        if pol.seat != seat:
+            problems.append(f"policy for {seat!r} names seat {pol.seat!r}")
+    mcp = _get(config, "mcp")
+    if not isinstance(mcp, dict):
+        problems.append("mcp: missing")
+        return
+    pols = _get(mcp, "policies")
+    if not isinstance(pols, dict):
+        problems.append("mcp.policies: missing")
+        return
+
+    # identity: strict JWT
+    jwt = pols.get("jwtAuth")
+    if not isinstance(jwt, dict):
+        problems.append("mcp.policies.jwtAuth: missing (seats must authenticate with their JWT)")
+    elif jwt.get("mode") != "strict":
+        problems.append("mcp.policies.jwtAuth.mode: must be 'strict' (agentgateway's default is 'optional')")
+
+    # tool allow-lists: exactly the rules the policies imply, as plain allow strings
+    rules = _get(pols, "mcpAuthorization", "rules")
+    if not isinstance(rules, list):
+        problems.append("mcp.policies.mcpAuthorization.rules: missing")
+    else:
+        if not all(isinstance(r, str) for r in rules):
+            problems.append("mcp.policies.mcpAuthorization.rules: every rule must be a plain CEL string")
+        want = set(cel_rules(policies))
+        have = {r for r in rules if isinstance(r, str)}
+        for r in sorted(have - want):
+            problems.append(f"mcpAuthorization rule not implied by any seat policy: {r}")
+        for r in sorted(want - have):
+            problems.append(f"mcpAuthorization rule missing (seat policy allows it): {r}")
+
+    # guardrails: exactly one remote processor (the gate), fail-closed, on tools/call requests, actor from jwt.sub
+    procs = _get(pols, "mcpGuardrails", "processors")
+    if not isinstance(procs, list):
+        problems.append("mcp.policies.mcpGuardrails.processors: missing")
+        procs = []
+    remote = [p for p in procs if isinstance(p, dict) and p.get("kind") == "remote"]
+    if len(remote) != 1:
+        problems.append(f"mcpGuardrails: need exactly one remote processor (the gate), found {len(remote)}")
+    for i, p in enumerate(procs):
+        where = f"mcpGuardrails.processors[{i}]"
+        if not isinstance(p, dict):
+            problems.append(f"{where}: not an object")
+            continue
+        if p.get("kind") not in ("remote", "expression"):
+            problems.append(f"{where}: unknown kind {p.get('kind')!r}")
+        if p.get("kind") == "expression" and "transform" in p:
+            problems.append(f"{where}: transform rewrites calls after the gate hashed them; not allowed")
+        if "failOpen" in json.dumps(p):
+            problems.append(f"{where}: failOpen is not allowed")
+    for p in remote:
+        if p.get("failureMode") != "failClosed":
+            problems.append("gate processor: failureMode must be 'failClosed'")
+        phase = _get(p, "methods", "tools/call")
+        phases = phase if isinstance(phase, list) else [phase]
+        if "request" not in phases:
+            problems.append("gate processor: methods['tools/call'] must include 'request'")
+        md = p.get("metadata")
+        if not isinstance(md, dict) or md.get("actor") != "jwt.sub":
+            problems.append("gate processor: metadata.actor must be exactly 'jwt.sub'")
+        elif md.get("subject", "jwt.office_subject") != "jwt.office_subject":
+            problems.append("gate processor: metadata.subject must be absent or exactly 'jwt.office_subject'")
+        if p.get("host") != GATE_HOST:
+            problems.append(f"gate processor: host must be {GATE_HOST} (the gate listens on loopback only)")
+    if "failOpen" in json.dumps(pols.get("mcpGuardrails", {})):
+        problems.append("mcpGuardrails: failOpen is not allowed")
+
+    # targets: names usable as `<target>_<tool>` prefixes
+    targets = mcp.get("targets")
+    if not isinstance(targets, list) or not targets:
+        problems.append("mcp.targets: missing")
+        targets = []
+    names = [t.get("name") if isinstance(t, dict) else None for t in targets]
+    for n in names:
+        if not isinstance(n, str) or not n or "_" in n:
+            problems.append(f"mcp.targets: name {n!r} must be a non-empty string without '_' (the prefix delimiter)")
+    if len(set(map(str, names))) != len(names):
+        problems.append("mcp.targets: duplicate target names")
+    if mcp.get("prefixMode") == "never" and len(targets) > 1:
+        problems.append("mcp.prefixMode 'never' with several targets leaves mcp.tool.target empty; use 'always'")
+    if mcp.get("failureMode") == "failOpen":
+        problems.append("mcp.failureMode: failOpen is not allowed")
+
+
+def load_policies(directory) -> dict:
+    out = {}
+    for p in sorted(Path(directory).glob("*.toml")):
+        pol = Policy.load(p)
+        if p.stem != pol.seat:
+            raise PolicyError(f"{p.name}: file name must be <seat>.toml (seat is {pol.seat!r})")
+        out[pol.seat] = pol
+    return out
+
+
+def main(argv=None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if len(argv) != 2:
+        print("usage: python -m deploy.check_config CONFIG.json POLICY_DIR", file=sys.stderr)
+        return 2
+    try:
+        config = json.loads(Path(argv[0]).read_text(encoding="utf-8"))
+        policies = load_policies(argv[1])
+    except (OSError, ValueError, PolicyError) as e:
+        print(f"check_config: {type(e).__name__}: {e}", file=sys.stderr)
+        return 1
+    if not policies:
+        print(f"check_config: no <seat>.toml policies in {argv[1]}", file=sys.stderr)
+        return 1
+    problems = check(config, policies)
+    for p in problems:
+        print(p)
+    if not problems:
+        print(f"ok: {len(policies)} seat(s), {len(cel_rules(policies))} rule(s)")
+    return 1 if problems else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

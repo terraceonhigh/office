@@ -1,0 +1,36 @@
+{
+  "config": {
+    "tracing": {"otlpEndpoint": "http://otel-collector:4317", "otlpProtocol": "grpc"}
+  },
+  "mcp": {
+    "port": 3000,
+    "prefixMode": "always",
+    "failureMode": "failClosed",
+    "policies": {
+      "jwtAuth": {
+        "mode": "strict",
+        "issuer": "office",
+        "audiences": ["office-gateway"],
+        "jwks": {"file": "/etc/office/jwks.json"}
+      },
+      "mcpAuthorization": {
+        "rules": [
+          "jwt.sub == \"researcher\" && mcp.tool.target == \"chat\" && mcp.tool.name in [\"read_messages\", \"send_message\"]",
+          "jwt.sub == \"researcher\" && mcp.tool.target == \"mail\" && mcp.tool.name in [\"send\"]"
+        ]
+      },
+      "mcpGuardrails": {
+        "processors": [
+          {"kind": "remote", "host": "127.0.0.1:9070", "failureMode": "failClosed",
+           "methods": {"tools/call": "request"},
+           "metadata": {"actor": "jwt.sub", "subject": "jwt.office_subject"}}
+        ]
+      }
+    },
+    "targets": [
+      {"name": "chat", "mcp": {"host": "http://127.0.0.1:7101/mcp"}},
+      {"name": "mail", "mcp": {"host": "http://127.0.0.1:7102/mcp"}},
+      {"name": "host", "mcp": {"host": "http://127.0.0.1:7103/mcp"}}
+    ]
+  }
+}

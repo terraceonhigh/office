@@ -1,0 +1,121 @@
+#!/bin/sh
+# office-launch: start one seat's harness with built-in tools off and only the Office MCP.
+# SPEC.md sections 5 and 6, invariant 10. Usage: office-launch argv | run PROMPT | idle
+# Env: OFFICE_ENGINE (claude|codex|opencode), OFFICE_MODEL, OFFICE_SEAT_ROOT; optional OFFICE_EFFORT.
+# Any bad input: message on stderr, nothing on stdout, exit 2 (fail closed).
+set -u
+
+die() { printf 'office-launch: %s\n' "$*" >&2; exit 2; }
+
+here=$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd -P) || die "cannot resolve launcher dir"
+
+engine=${OFFICE_ENGINE:-}
+model=${OFFICE_MODEL:-}
+root=${OFFICE_SEAT_ROOT:-}
+effort=${OFFICE_EFFORT:-}
+
+[ -n "$engine" ] || die "OFFICE_ENGINE is not set"
+[ -n "$model" ] || die "OFFICE_MODEL is not set"
+[ -n "$root" ] || die "OFFICE_SEAT_ROOT is not set"
+case $root in /*) ;; *) die "OFFICE_SEAT_ROOT must be an absolute path" ;; esac
+case $root in *[!A-Za-z0-9_./-]*) die "OFFICE_SEAT_ROOT has unsupported characters" ;; esac
+# No '.'/'..' components, no empty components, no bare '/', no trailing slash: the root is used
+# unnormalised as --seat-root and CODEX_HOME, so '/seat/..' would point the MCP server at '/'.
+case "$root/" in */./*|*/../*|*//*) die "OFFICE_SEAT_ROOT must be a normalised path (no '.', '..', '//', trailing '/')" ;; esac
+case $model in -*) die "OFFICE_MODEL must not start with '-'" ;; esac
+if [ -n "$effort" ]; then
+    case $effort in *[!a-z]*) die "OFFICE_EFFORT must be lowercase letters only" ;; esac
+fi
+
+# The claude and opencode configs are static files that name /seat; refuse a different root
+# rather than start an MCP server pointed at the wrong folder.
+static_root_check() {
+    [ "$root" = /seat ] || die "engine $engine uses a static config with --seat-root /seat; OFFICE_SEAT_ROOT=$root is not supported"
+}
+
+sub=${1:-}
+[ $# -gt 0 ] && shift
+prompt=
+case $sub in
+argv) [ $# -eq 0 ] || die "argv takes no arguments" ;;
+run)
+    [ $# -eq 1 ] || die "usage: office-launch run PROMPT"
+    prompt=$1
+    [ -n "$prompt" ] || die "empty PROMPT"
+    # A leading '-' would be read as a harness flag.
+    case $prompt in -*) die "PROMPT must not start with '-'" ;; esac
+    # A single bare word could be taken as a harness subcommand (claude update/mcp, codex resume...).
+    case $prompt in *[[:space:]]*) ;; *) die "PROMPT must contain more than one word" ;; esac
+    ;;
+idle) exec sleep infinity ;;
+*) die "usage: office-launch argv | run PROMPT | idle" ;;
+esac
+
+# Set the positional parameters to the harness argv (without the prompt).
+case $engine in
+claude)
+    static_root_check
+    cfg=$here/mcp/claude-office.json
+    [ -r "$cfg" ] || die "missing $cfg"
+    set -- claude -p --model "$model" --tools "" --strict-mcp-config --mcp-config "$cfg" \
+        --allowedTools mcp__office__bash --permission-mode dontAsk
+    ;;
+codex)
+    args_json=$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1:], separators=(",", ":")))' \
+        -m office_bash.server --seat-root "$root" </dev/null) || die "python3 failed"
+    set -- codex exec -m "$model" -s read-only \
+        -c 'mcp_servers.office.command="python3"' \
+        -c "mcp_servers.office.args=$args_json" \
+        -c 'mcp_servers.office.default_tools_approval_mode="approve"'
+    [ -z "$effort" ] || set -- "$@" -c "model_reasoning_effort=\"$effort\""
+    ;;
+opencode)
+    static_root_check
+    ocfg=$here/opencode/office.json
+    [ -r "$ocfg" ] || die "missing $ocfg"
+    set -- opencode run -m "$model"
+    ;;
+*)
+    die "unknown OFFICE_ENGINE '$engine' (claude|codex|opencode)"
+    ;;
+esac
+
+if [ "$sub" = argv ]; then
+    # json.dumps escapes quotes, backslashes and control characters.
+    out=$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1:]))' "$@" </dev/null) || die "python3 failed"
+    printf '%s\n' "$out"
+    exit 0
+fi
+
+case $engine in
+codex)
+    CODEX_HOME=$root/home/.codex; export CODEX_HOME
+    # -c only overrides keys; it cannot remove an [mcp_servers.X] table the seat planted in its
+    # (seat-writable) config.toml. Refuse to start if any exists (invariant 10). Fail closed on parse errors.
+    python3 -c '
+import sys, tomllib
+p = sys.argv[1]
+try:
+    f = open(p, "rb")
+except FileNotFoundError:
+    sys.exit(0)
+with f:
+    c = tomllib.load(f)
+bad = "mcp_servers" in c or any(isinstance(v, dict) and "mcp_servers" in v for v in c.get("profiles", {}).values())
+sys.exit(3 if bad else 0)
+' "$CODEX_HOME/config.toml" </dev/null >/dev/null 2>&1 \
+        || die "$CODEX_HOME/config.toml is unreadable or defines mcp_servers; refusing (only the Office MCP may load)"
+    ;;
+opencode)
+    # [A] opencode merges OPENCODE_CONFIG with global config and these env overrides; drop/refuse them.
+    unset OPENCODE_CONFIG_CONTENT OPENCODE_CONFIG_DIR
+    for g in "${XDG_CONFIG_HOME:-${HOME:-/nonexistent}/.config}/opencode/opencode.json" \
+             "${XDG_CONFIG_HOME:-${HOME:-/nonexistent}/.config}/opencode/opencode.jsonc" \
+             "${XDG_CONFIG_HOME:-${HOME:-/nonexistent}/.config}/opencode/config.json"; do
+        [ ! -e "$g" ] || die "global opencode config $g exists; refusing (it would be merged in)"
+    done
+    OPENCODE_CONFIG=$ocfg; export OPENCODE_CONFIG
+    ;;
+esac
+# stdin from /dev/null: a never-closing pipe would hang `claude -p`, and piped text would join the task.
+exec "$@" "$prompt" </dev/null

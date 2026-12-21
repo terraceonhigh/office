@@ -1,0 +1,4 @@
+# The seats' network: no route out. Only office-egress (the allow-list proxy) and office-gateway are reachable.
+[Network]
+NetworkName=office-seats
+Internal=true

@@ -1,0 +1,33 @@
+# Podman quadlet template for one seat (SPEC section 4). %i = seat id.
+# Install in /etc/containers/systemd/ (rootful) or ~/.config/containers/systemd/ (rootless), then
+#   systemctl [--user] daemon-reload && systemctl [--user] start seat@researcher
+# Jobs: podman exec seat-researcher office-launch run "<prompt>"
+# Freeze a seat: delete /etc/office/seats/<seat>.jwt and its JWKS entry, then reload the gateway.
+[Unit]
+Description=Office seat %i
+After=office-egress.service
+Wants=office-egress.service
+
+[Container]
+ContainerName=seat-%i
+# [A] the seat image (Debian + python3 + harness + office_bash, `office` in /usr/local/bin) is built separately.
+Image=localhost/office-seat:latest
+EnvironmentFile=/etc/office/seats/%i.env
+# The only writable mount: the seat folder (brief.md, handover.md, memory/, workspace/, scratch/, home/).
+Volume=/srv/office/seats/%i:/seat:Z
+Volume=/etc/office/seats/%i.jwt:/run/office/seat.jwt:ro,Z
+ReadOnly=true
+Tmpfs=/tmp
+Network=office-seats.network
+Environment=HTTPS_PROXY=http://office-egress:8888 HTTP_PROXY=http://office-egress:8888 NO_PROXY=office-gateway
+DropCapability=ALL
+NoNewPrivileges=true
+PidsLimit=512
+Memory=4g
+Exec=office-launch idle
+
+[Service]
+Restart=always
+
+[Install]
+WantedBy=default.target
