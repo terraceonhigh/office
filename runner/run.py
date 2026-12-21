@@ -17,8 +17,9 @@ moves forward, so it returns to the primary only between jobs, after its cooldow
     hung    no event for --liveness-s: kill the process group, retry once, then fail over
     every engine failed or cooling: stop                                      exit 3
 
-The runner only sets OFFICE_ENGINE, OFFICE_MODEL, OFFICE_EFFORT, OFFICE_EVENTS and OFFICE_AUTH on the inherited
-environment: the same seat JWT/env goes to every engine and nothing is added. OFFICE_AUTH=sub:<name> only selects
+The runner only sets OFFICE_ENGINE, OFFICE_MODEL, OFFICE_EFFORT, OFFICE_EVENTS and OFFICE_AUTH (plus OFFICE_RESUME,
+OFFICE_FORK and OFFICE_RESUME_AT for a claude context request; inherited copies of all of these are dropped) on the
+inherited environment: the same seat JWT/env goes to every engine and nothing is added. OFFICE_AUTH=sub:<name> only selects
 which of the seat's own login folders the vendor harness reads (office-launch); it grants nothing.
 Context requests: after an ok harness turn the runner applies a pending `office context cut|reset|compact` request
 from the seat folder (runner/context.py) and continues the job, at most --ctx-max-ops times per job.
@@ -328,6 +329,9 @@ class Runner:
                 why = f"{e.key}: {sig.cls}"
                 if sig.cls == C.OK:
                     req, bad = X.take_request(self.seat_dir)
+                    if bad and X.STUCK in bad:                 # cannot be removed: never act on it (no loop)
+                        self.announce(f"context request ignored: {bad}")
+                        req = bad = None
                     if (req or bad) and ctx_ops >= self.ctx_max_ops:
                         self.announce(f"context request ignored: {self.ctx_max_ops} already applied in this job")
                     elif req or bad:

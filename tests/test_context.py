@@ -562,3 +562,37 @@ def test_failed_cut_resume_falls_back_to_reset(rig):
     third = rig.launches()[2]
     assert flags(third)["resume"] is None and "HANDOVER" in third["prompt"]
     assert any("context resume failed" in x for x in rig.lines)
+
+
+def test_unremovable_request_is_ignored_not_looped(rig):
+    (rig.seat / X.CTX_DIR / X.REQUEST_NAME).mkdir(parents=True)          # a directory: cannot be unlinked
+    rig.steps({"events": claude_ok(S1)})
+    assert rig.runner().run("do the task").status == "ok"
+    assert len(rig.launches()) == 1 and any("could not be removed" in x for x in rig.lines)
+
+
+def test_list_survives_surrogates_and_escapes_in_previews(tmp_path):
+    seat, cfg = tmp_path / "seat", tmp_path / "cfg"
+    seat.mkdir()
+    t = T()
+    t.prompt("go \x1b[2J now")
+    t.add("assistant", [{"type": "tool_use", "id": "toolu_x", "name": "bash", "input": {"command": "echo \ud800\x00"}}],
+          stop="tool_use")
+    t.result("toolu_x")
+    p = cfg / "projects" / "-seat" / f"{S1}.jsonl"
+    p.parent.mkdir(parents=True)
+    p.write_text(t.text(), encoding="utf-8", errors="surrogatepass")
+    X.write_session(seat, {"harness": "claude", "session_id": S1, "config_dir": str(cfg)})
+    r = office("list", "--seat-root", str(seat), env_extra={"PYTHONIOENCODING": "utf-8"})
+    assert r.returncode == 0, r.stderr
+    assert "\x1b" not in r.stdout and "\x00" not in r.stdout and "tool_use bash" in r.stdout
+
+
+def test_sub_login_session_points_at_the_seat_home(rig):
+    rig.steps({"events": claude_ok(S1)})
+    eng = from_dict({"engines": [{"harness": "claude", "model": "m", "auth": "sub:claude-x"}]})
+    env = {"PATH": f"{rig.seat.parent / 'bin'}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+           "FAKE_DIR": str(rig.seat.parent / "fake"), "OFFICE_SEAT_ROOT": "/seat", "HOME": str(rig.seat.parent)}
+    assert Runner(eng, rig.seat, env=env, sleep=lambda s: None, liveness_s=20).run("do the task").status == "ok"
+    info = json.loads((rig.seat / X.CTX_DIR / X.SESSION_NAME).read_text())
+    assert info["config_dir"] == str(rig.seat / "home" / "claude-x") and info["session_id"] == S1

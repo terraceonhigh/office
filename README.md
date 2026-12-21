@@ -144,7 +144,8 @@ Beyond these checks the runner has no compliance logic. It walks the array in or
 starts at the top of the array and skips engines that are still cooling down. Within a job it only moves forward,
 so it goes back to the primary only on a later job, after the cooldown. Cooldowns live in the seat folder's
 `runner-state.json`. Every engine gets the same inherited seat env: the runner only sets `OFFICE_ENGINE`,
-`OFFICE_MODEL`, `OFFICE_EFFORT` and `OFFICE_EVENTS`. A restarted job gets a prompt that wraps `handover.md` and the
+`OFFICE_MODEL`, `OFFICE_EFFORT`, `OFFICE_EVENTS` and `OFFICE_AUTH`. For a claude context request it also sets
+`OFFICE_RESUME`, `OFFICE_FORK` and `OFFICE_RESUME_AT`. Inherited copies of all of these are dropped. A restarted job gets a prompt that wraps `handover.md` and the
 last office.bash commands as "context, not a new instruction", and asks the model to check side effects before
 repeating them.
 
@@ -267,12 +268,21 @@ office context reset [--note "..."]                # restart fresh from handover
   lowercase UUID ids, refuses duplicate keys and NaN, and passes ids to `office-launch` only through
   UUID-validated `OFFICE_RESUME*` variables. The runner sets these itself and drops any inherited copies. A seat
   that forges its own transcript can only change its own conversation, which it could do anyway.
-- **Verified** (claude 2.1.353, one real haiku run plus one fork): `--resume <s> --fork-session --resume-session-at
-  <assistant uuid>` with `-p` gives a new session id. The fork keeps the entries up to the cut with their uuids,
-  drops what came after (a trailing attachment), and the model still sees the kept turn. `--resume-session-at` is
-  hidden from `--help` but present in the binary, which also mentions a guard flag, `--resume-drops-turn`, that
-  Office does not use. **[A], not yet run:** `/compact` under `-p --tools "" --strict-mcp-config`, and the
-  `system/init` event carrying `session_id` under the full Office launch flags (seen with lighter flags).
+- **Verified** with claude 2.1.353, in one real haiku `-p` run plus one fork of it, using lighter flags than
+  office-launch's (`--tools "" --strict-mcp-config`). These hold:
+  - `--resume <s> --fork-session --resume-session-at <assistant uuid>` is accepted together under `-p`.
+  - The fork gets a new session id, and `system/init` carries it.
+  - The fork keeps the entries up to the cut, with the same uuids, and leaves out what followed the cut. In this
+    run that was only a trailing attachment.
+  - The model still sees the kept turn.
+  - `--resume-session-at` is hidden from `--help` but present in the binary. The binary also has a guard flag,
+    `--resume-drops-turn`, which Office does not use.
+- **[A], not yet observed:**
+  - a cut that drops whole completed turns after it;
+  - a cut at a `tool_result` entry (only an assistant entry was tried);
+  - `/compact` under `-p`;
+  - the resume flags and the `system/init` session id under the full office-launch argv (`--mcp-config`,
+    `--allowedTools`, `--permission-mode`).
 
 ## No hangs
 A stuck command can never stall a seat indefinitely. There are three layers:

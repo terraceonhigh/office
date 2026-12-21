@@ -43,6 +43,9 @@ BACKGROUND_START_RATIO = 0.65                 # T3: start preparing a compaction
 DEFAULT_WINDOW_TOKENS = 200_000               # [A] overridable with OFFICE_CONTEXT_WINDOW
 
 
+STUCK = "the request file could not be removed"
+
+
 class Unavailable(Exception):
     """The transcript (or request) is missing, unreadable or in a shape this module does not recognise."""
 
@@ -155,6 +158,11 @@ def write_json_in(seat_dir: Path | str, name: str, obj) -> None:
         os.close(fd)
 
 
+def printable(text: str) -> str:
+    """No control characters or lone surrogates (they break a terminal or a non-UTF-8-safe stdout)."""
+    return "".join(ch for ch in text if ord(ch) >= 32 and ord(ch) != 127 and not 0xD800 <= ord(ch) <= 0xDFFF)
+
+
 def _str(v) -> str | None:
     return v if isinstance(v, str) else None
 
@@ -193,7 +201,7 @@ def _slim(e: dict, nbytes: int) -> dict:
                                  "forkedFrom")}
     out["message"] = {"id": m.get("id"), "stop_reason": m.get("stop_reason"), "role": m.get("role"),
                       "usage": m.get("usage") if isinstance(m.get("usage"), dict) else None, "blocks": blocks}
-    out["_preview"] = " ".join(preview.split())[:PREVIEW_CHARS * 3]
+    out["_preview"] = printable(" ".join(preview.split())[:PREVIEW_CHARS * 3])
     out["_bytes"] = nbytes
     return out
 
@@ -515,7 +523,7 @@ def take_request(seat_dir: Path | str) -> tuple[dict | None, str | None]:
         except FileNotFoundError:
             pass
         except OSError as e:
-            return None, f"the request file could not be removed ({e.strerror or e}); ignored"
+            return None, f"{STUCK} ({e.strerror or e}); ignored"
     finally:
         os.close(fd)
     if err:
