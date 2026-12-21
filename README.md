@@ -340,8 +340,9 @@ A stuck command can never stall a seat indefinitely. There are three layers:
 2. **Harness backstop:** the launchers set the harness's own MCP tool timeout to the ceiling + 60 s (Claude `MCP_TOOL_TIMEOUT`, Codex `mcp_servers.office.tool_timeout_sec`). So even a wedged server returns an error to the model instead of blocking the turn.
    The runner's `--liveness-s` (no harness event for that long = hung) must therefore be larger than
    `OFFICE_BASH_MAX_TIMEOUT_S + 60` (960 s with the default ceiling): a model-set command that legitimately runs to
-   the ceiling produces no events meanwhile. `runner run` refuses to start otherwise (exit 64, naming both
-   numbers). Raise `--liveness-s` together with the ceiling.
+   the ceiling produces no events meanwhile. Without the flag, the default (1200 s) is raised to the ceiling + 120 s
+   when that is larger. An explicit `--liveness-s` at or below the ceiling + 60 is refused (exit 64, naming both
+   numbers).
 3. **Seat:** the container's health check and `Restart=` restart a seat that stops making progress. The seat resumes from its `handover.md`.
 
 ## Engines and accounts

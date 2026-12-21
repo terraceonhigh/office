@@ -737,8 +737,9 @@ DESIGN section 9. `python -m runner check [--config FILE]` and `python -m runner
   is launched with `PR_SET_PDEATHSIG = SIGKILL` on Linux, so a SIGKILLed runner takes the harness with it.
   Usage errors exit 64: unknown flags, and numbers out of range (non-finite; `--liveness-s` <= 0; negative
   backoff or cooldowns; `--retry-max` or `--ctx-max-ops` above 100; `--quota-used-pct` outside (0, 100]). `run` also
-  exits 64 when `--liveness-s` <= `OFFICE_BASH_MAX_TIMEOUT_S` (default 900) + 60, because a silent office.bash command
-  that long would be killed as hung. An uncaught exception in the runner exits 70 (internal), never 1. Detail text is passed through `classify.redact()` before it reaches the state file,
+  exits 64 when an explicit `--liveness-s` <= `OFFICE_BASH_MAX_TIMEOUT_S` (default 900) + 60, because a silent
+  office.bash command that long would be killed as hung; without the flag the default 1200 is raised to the ceiling
+  + 120 when that is larger. An uncaught exception in the runner exits 70 (internal), never 1. Detail text is passed through `classify.redact()` before it reaches the state file,
   the announce line or the JSON result.
 - **Known deviations** (decisions pending): `auth` is a load-time check only, with no per-engine login dir
   at runtime; an unexplained crash, including death by signal, is task, not failover as DESIGN says.

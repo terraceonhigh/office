@@ -67,6 +67,7 @@ EXIT_TIMEOUT = 6                                     # the job ran past --job-ma
 EXIT_STOPPED = 5                                     # the runner got SIGTERM/SIGINT/SIGHUP; harness group killed
 EXIT_INTERNAL = 70                                   # EX_SOFTWARE: a bug in the runner, not the task's failure
 BASH_MAX_TIMEOUT_DEFAULT = 900                       # office-launch: ${OFFICE_BASH_MAX_TIMEOUT_S:-900}
+DEFAULT_LIVENESS_S = 1200.0
 LIVENESS_MARGIN_S = 60                               # the harness MCP tool timeout is the bash ceiling + 60 s
 MAX_BACKOFF_EXP = 30                                 # 2 ** 30 * backoff_s is far past backoff_max_s; no overflow
 SET_KEYS = ("OFFICE_ENGINE", "OFFICE_MODEL", "OFFICE_EFFORT", "OFFICE_EVENTS", "OFFICE_AUTH",
@@ -314,6 +315,8 @@ class Runner:
         deadline, cap = time.monotonic() + self.attempt_max_s, "attempt"
         if self._job_deadline is not None and self._job_deadline < deadline:
             deadline, cap = self._job_deadline, "job"
+        if time.monotonic() >= deadline:                   # e.g. a compact launch at the job's end: never start it
+            return C.Signal(C.TIMEOUT, detail="job ran past --job-max-s before this launch; not started"), []
         with tempfile.TemporaryFile() as err:
             try:
                 p = subprocess.Popen([*self.launcher, "run", prompt], env=self.engine_env(e, extra_env),
@@ -718,8 +721,9 @@ def _main(argv: list[str] | None) -> int:
     ap.add_argument("--state-dir", default=os.environ.get("OFFICE_RUNNER_STATE_DIR") or None,
                     help="runner-state.json, .runner.lock, runner-forks.json (default: the seat folder; better: a "
                          "runner-owned directory the seat cannot write)")
-    ap.add_argument("--liveness-s", type=_number(float, 0, 7 * DAY, lo_open=True), default=1200,
-                    help="no harness event for this long = hung; must exceed OFFICE_BASH_MAX_TIMEOUT_S + 60")
+    ap.add_argument("--liveness-s", type=_number(float, 0, 7 * DAY, lo_open=True), default=None,
+                    help="no harness event for this long = hung (default 1200, raised to the bash ceiling + 120 "
+                         "when that is larger); an explicit value must exceed OFFICE_BASH_MAX_TIMEOUT_S + 60")
     ap.add_argument("--attempt-max-s", type=_number(float, 0, 30 * DAY, lo_open=True), default=4 * 3600,
                     help="wall-clock cap per harness launch (events do not extend it); over it: kill, fail over")
     ap.add_argument("--job-max-s", type=_number(float, 0, 30 * DAY, lo_open=True), default=12 * 3600,
@@ -762,6 +766,8 @@ def _main(argv: list[str] | None) -> int:
     except ValueError as x:
         print(f"office-runner: {x}", file=sys.stderr)
         return EXIT_USAGE
+    if a.liveness_s is None:                               # default: follow the seat's ceiling, with slack
+        a.liveness_s = max(DEFAULT_LIVENESS_S, float(bash_max + 2 * LIVENESS_MARGIN_S))
     if a.liveness_s <= bash_max + LIVENESS_MARGIN_S:
         print(f"office-runner: --liveness-s {a.liveness_s:g} must exceed OFFICE_BASH_MAX_TIMEOUT_S + "
               f"{LIVENESS_MARGIN_S} = {bash_max + LIVENESS_MARGIN_S}: a silent office.bash command that long would "

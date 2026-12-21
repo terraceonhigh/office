@@ -54,7 +54,8 @@ TRANSIENT = R(r"overloaded|\b5\d\d\b|internal server error|service unavailable|b
 # authentication...) count only on a line shaped like the harness's own error output ("Error: ...", "ERROR ...",
 # "fatal: ...") [A: no harness stderr was recorded live; the shape follows the config-error lines BADFLAGS matches].
 AUTHN_STRONG = R(r"invalid api key|invalid x-api-key|not logged in|please run /login")
-HARNESS_ERROR_LINE = r"^\s*(?:error|fatal)\b\s*[:\[]?\s"
+HARNESS_ERROR_LINE = (r"^\s*(?:\S*\d\d:\d\d:\d\d\S*\s+)?"          # optional log timestamp (codex tracing) [A]
+                      r"(?:error|fatal)\b\s*[:\[]?\s")
 AUTHN_ON_ERROR_LINE = R(HARNESS_ERROR_LINE + r".*(?:" + AUTHN.pattern + r")")
 BADFLAGS = R(r"unknown option|unexpected argument|unrecognized (option|argument)|invalid value for"
              r"|^office-launch: |requires --verbose")

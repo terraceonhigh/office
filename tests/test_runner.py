@@ -217,6 +217,8 @@ CASES = [
     ("claude", {"exit": 1, "stderr": "Error: authentication failed (401)\n"}, C.AUTH),
     ("codex", {"exit": 1, "stderr": "ERROR codex: unexpected status 401 Unauthorized\n"}, C.AUTH),
     ("codex", {"exit": 1, "stderr": "fatal: OAuth refresh token expired\n"}, C.AUTH),
+    ("codex", {"exit": 1, "stderr": "2026-12-21T00:00:00.000000Z ERROR codex_core: 401 Unauthorized\n"}, C.AUTH),
+    ("codex", {"exit": 1, "stderr": "2026-12-21T00:00:00.000000Z WARN rmcp: tool server said 401\n"}, C.TASK),
     ("claude", {"exit": 1, "stderr": "Invalid API key \u00b7 Please run /login\n"}, C.AUTH),
     ("codex", {"exit": 1, "stderr": "You are not logged in. Run codex login.\n"}, C.AUTH),
 ]
@@ -665,6 +667,7 @@ def test_huge_retry_max_cannot_overflow_backoff(rig):
 @pytest.mark.parametrize("bash_max,liveness,ok", [
     (None, 1200, True), (None, 960, False), (None, 961, True), ("", 960, False),
     ("1800", 1200, False), ("1800", 1861, True), ("abc", 5000, False), ("0", 5000, False),
+    (None, None, True), ("1800", None, True), ("abc", None, False),      # no flag: the default follows the ceiling
 ])
 def test_liveness_must_outlast_the_bash_ceiling(rig, monkeypatch, capsys, bash_max, liveness, ok):
     rig.script("claude/m1", {"fixture": "claude_ok.jsonl"})
@@ -675,7 +678,7 @@ def test_liveness_must_outlast_the_bash_ceiling(rig, monkeypatch, capsys, bash_m
     else:
         monkeypatch.setenv("OFFICE_BASH_MAX_TIMEOUT_S", bash_max)
     rc = main(["run", "do the task", "--config", str(_cfg(rig)), "--seat-dir", str(rig.seat),
-               "--liveness-s", str(liveness)])
+               *([] if liveness is None else ["--liveness-s", str(liveness)])])
     if ok:
         assert rc == EXIT_OK and len(rig.launches()) == 1
     else:
@@ -903,3 +906,11 @@ def test_fence_tag_avoids_text_that_contains_it(monkeypatch):
     seq = iter(["aaaa", "bbbb"])
     monkeypatch.setattr(R.secrets, "token_hex", lambda n: next(seq))
     assert R.fence_tag("xx aaaa yy") == "bbbb"
+
+
+def test_no_launch_after_the_job_deadline(rig):
+    rig.script("claude/m1", {"fixture": "claude_ok.jsonl"})
+    r = rig.runner(engines("claude/m1"))
+    r._job_deadline = time.monotonic() - 1
+    sig, _ = r.attempt(engines("claude/m1").engines[0], "do the task")
+    assert sig.cls == C.TIMEOUT and not rig.launches()
