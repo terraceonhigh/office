@@ -268,7 +268,9 @@ class Bench:
                 raise BenchError(f"{where}.first_instance: a boolean")
             cfg = {"name": name, "legacy": False, "jurisdiction": list(jur), "selectors": list(sel),
                    "panel_size": ps, "quorum": q, "powers": set(powers), "binding": binding, "appeals_to": app,
-                   "first_instance": fi, "tally": "single" if ps == 1 else "quorum", "members_n": len(members)}
+                   "first_instance": fi, "members_n": len(members),
+                   # a whole body of one binding member is a single judge (it may refer, and approve/reject)
+                   "tally": "single" if ps == 1 or (ps == "all" and size == 1) else "quorum"}
             for k, dflt in _LIFT_OFF.items():
                 v = t.get(k, dflt)
                 if k == "cooling_off_s":

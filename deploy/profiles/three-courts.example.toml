@@ -1,0 +1,78 @@
+# Example bench (SPEC 3.7): trial -> appellate -> supreme, as a court graph. The supreme court is the whole body of
+# three humans deciding by a strict majority, and is the only court that may lift an absolute deny entry: one exact
+# request, one-time leave, after a cooling-off; no precedent over an absolute entry, no cap override.
+# Lifts also need the gateway's call-only rule: python -m deploy.check_config CONFIG POLICY_DIR BENCH.toml.
+# For a one-person office see sole-sovereign.example.toml.
+
+[court]
+petition_min_reason = 40
+max_open_per_seat = 20
+
+[[courts]]
+name = "trial"                    # first instance for everything: one judge, a domain's justice
+jurisdiction = ["*"]
+bench = ["justice:chat", "justice:mail", "justice:pay", "justice:host"]
+panel_size = 1
+powers = ["deny", "leave", "precedent"]
+appeals_to = "appellate"
+
+[[courts]]
+name = "spend"                    # a circuit: spend goes to finance at first instance (more specific wins)
+jurisdiction = ["pay.*"]
+bench = ["justice:pay"]
+panel_size = 1
+powers = ["deny", "leave", "precedent"]
+appeals_to = "appellate"
+
+[[courts]]
+name = "appellate"                # a panel of three, drawn at random; no lift power
+jurisdiction = ["*"]
+bench = ["justice:chat", "justice:mail", "justice:pay", "justice:host", "role:principal"]
+panel_size = 3
+quorum = "majority"
+powers = ["deny", "leave", "precedent", "overturn_deny"]
+appeals_to = "supreme"
+
+[[courts]]
+name = "supreme"                  # the whole body; the only court that may lift an absolute deny entry
+jurisdiction = ["*"]
+bench = ["principal", "cfo", "general-counsel"]
+panel_size = "all"
+quorum = "majority"               # 2 of 3; an integer is allowed (1 lets one member act alone)
+powers = ["deny", "leave", "precedent", "overturn_deny", "lift_absolute"]
+binding = "human"
+cooling_off_s = 3600              # a lift becomes usable an hour after the quorum is reached
+absolute_precedent = false        # lifts are one exact request, consumed once
+allow_cap_override = false
+ttl_s = 259200
+on_timeout = "pending"
+
+[[identities]]
+id = "principal"
+kind = "human"
+tags = ["role:principal"]
+
+[[identities]]
+id = "cfo"
+kind = "human"
+tags = ["justice:pay"]
+
+[[identities]]
+id = "general-counsel"
+kind = "human"
+tags = []
+
+[[identities]]
+id = "registry"
+kind = "human"
+tags = ["role:sysadmin", "justice:host"]
+
+[[identities]]
+id = "comms-owner"
+kind = "human"
+tags = ["justice:chat", "justice:mail"]
+
+[[identities]]
+id = "team-lead"
+kind = "human"
+tags = ["justice:chat", "justice:mail"]

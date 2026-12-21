@@ -586,3 +586,30 @@ def test_review_fixes(make):
         (ROOT / "deploy" / "profiles" / "autonomous-worker.example.toml").read_text()), db="g3.db")
     with pytest.raises(ValueError, match="human member"):
         g.withdraw("c-any", "judge-a")
+
+
+@pytest.mark.parametrize("name", ["three-courts", "sole-sovereign", "autonomous"])
+def test_example_benches_load_and_cover_the_example_policies(name):
+    from deploy.check_config import load_policies
+    from gate.bench import load_bench
+    b = load_bench(ROOT / "deploy" / "profiles" / f"{name}.example.toml")
+    assert b.lifts_absolute and b.uncovered(load_policies(ROOT / "deploy" / "policies")) == []
+    assert b.autonomous == (name == "autonomous")
+
+
+def test_sole_sovereign_lifts_through_the_court(make):
+    from gate.bench import load_bench
+    raw = tomllib.loads((ROOT / "deploy" / "profiles" / "sole-sovereign.example.toml").read_text())
+    load_bench(ROOT / "deploy" / "profiles" / "sole-sovereign.example.toml")
+    pol = copy.deepcopy(BASE_POLICY)
+    pol["sponsor"] = "principal"                    # the one member sponsors the seat too, and still sits
+    gate, store, _, _ = make(raw, policy=pol)
+    d = gate.decide(call(**SHELL))
+    t = gate.petition(d.audit_id, "researcher", REASON)
+    with pytest.raises(ValueError, match="cannot lift"):
+        gate.rule(t["case_id"], "principal", "leave", request_hash=t["request_hash"])
+    gate.rule(t["case_id"], "principal", "refer")
+    (sup,) = [c for c in store.rows("cases") if c["court"] == "supreme"]
+    assert json.loads(sup["bench_json"]) == ["principal"] and sup["quorum"] == 1
+    vote(gate, sup, "principal")
+    assert gate.decide(call(**SHELL)).verdict == "pending"                  # cooling off

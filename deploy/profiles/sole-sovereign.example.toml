@@ -1,0 +1,28 @@
+# Example bench (SPEC 3.7): a one-person office. The principal is the whole supreme court, so a quorum of one is the
+# sovereign acting in person, but still through the court: a petition, a vote that names the exact request hash, a
+# signed one-time lift, a cooling-off, and the audit. Agent seats may sit as advisory clerks only.
+
+[court]
+petition_min_reason = 40
+
+[[courts]]
+name = "trial"                    # the principal judges asks alone (as the core court does); absolute petitions it
+jurisdiction = ["*"]              # can only refuse or refer up. "all": a whole body sits even when it is the seat's
+bench = ["principal"]             # sponsor (a panel_size = 1 draw would exclude the sponsor and find no judge)
+panel_size = "all"
+powers = ["deny", "leave", "precedent"]
+appeals_to = "supreme"
+
+[[courts]]
+name = "supreme"
+jurisdiction = ["*"]
+bench = ["principal"]
+panel_size = "all"
+quorum = 1
+powers = ["deny", "leave", "precedent", "overturn_deny", "lift_absolute"]
+cooling_off_s = 600
+
+[[identities]]
+id = "principal"
+kind = "human"
+tags = ["role:principal"]
