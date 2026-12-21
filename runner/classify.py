@@ -21,6 +21,7 @@ A "soft" quota row is the proactive threshold: the job may still finish ok; the 
 """
 from __future__ import annotations
 
+import dataclasses
 import datetime as _dt
 import re
 from dataclasses import dataclass
@@ -48,6 +49,13 @@ AUTHN = R(r"invalid api key|invalid x-api-key|/login|not logged in|log ?in again
           r"|authentication|\b401\b|token (has )?expired|refresh token")
 TRANSIENT = R(r"overloaded|\b5\d\d\b|internal server error|service unavailable|bad gateway|timed? ?out"
               r"|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|network|connection|fetch failed|stream disconnected")
+# stderr is shared: the harness writes its own errors there, but so do the MCP servers it spawns (and whatever they
+# log about the tools they call). Only unambiguous login phrases count anywhere; the broad AUTHN words (401, oauth,
+# authentication...) count only on a line shaped like the harness's own error output ("Error: ...", "ERROR ...",
+# "fatal: ...") [A: no harness stderr was recorded live; the shape follows the config-error lines BADFLAGS matches].
+AUTHN_STRONG = R(r"invalid api key|invalid x-api-key|not logged in|please run /login")
+HARNESS_ERROR_LINE = r"^\s*(?:error|fatal)\b\s*[:\[]?\s"
+AUTHN_ON_ERROR_LINE = R(HARNESS_ERROR_LINE + r".*(?:" + AUTHN.pattern + r")")
 BADFLAGS = R(r"unknown option|unexpected argument|unrecognized (option|argument)|invalid value for"
              r"|^office-launch: |requires --verbose")
 EPOCH_IN_TEXT = R(r"\|(\d{10,13})\b")                # "Claude AI usage limit reached|1767225600" [A]
@@ -92,8 +100,13 @@ EVENT_RULES = [
 STDERR_RULES = [
     ("*", {"stderr": BADFLAGS}, CONFIG, {}),
     ("*", {"stderr": USAGE}, QUOTA, {"reset_text": "stderr"}),
-    ("*", {"stderr": AUTHN}, AUTH, {}),
+    ("*", {"stderr": AUTHN_STRONG}, AUTH, {}),
+    ("*", {"stderr": AUTHN_ON_ERROR_LINE}, AUTH, {}),
 ]
+
+# Events that end a turn. A transient signal (retry) seen before the last of these was recovered from: the harness
+# carried on and the turn ended some other way, so it must not outrank that final outcome.
+FINAL_EVENTS = {"claude": frozenset({"result"}), "codex": frozenset({"turn.completed", "turn.failed"})}
 
 EXIT_RULES = [
     ("*", {"exit": 126}, CONFIG, {}),                # launcher/harness not executable
@@ -109,6 +122,7 @@ class Signal:
     soft: bool = False
     reset_at: float | None = None
     detail: str = ""
+    final: bool = False          # from an event that ends a turn (FINAL_EVENTS)
 
 
 def _get(obj, path: str):
@@ -167,7 +181,12 @@ def _first(rules, harness: str, obj, pct: float) -> Signal | None:
 
 
 def classify_event(harness: str, event: dict, quota_used_pct: float) -> Signal | None:
-    return _first(EVENT_RULES, harness, event, quota_used_pct) if isinstance(event, dict) else None
+    if not isinstance(event, dict):
+        return None
+    s = _first(EVENT_RULES, harness, event, quota_used_pct)
+    if s is not None and event.get("type") in FINAL_EVENTS.get(harness, ()):
+        s = dataclasses.replace(s, final=True)
+    return s
 
 
 def decide(harness: str, signals: list[Signal], exit_code: int | None, stderr: str,
@@ -176,6 +195,8 @@ def decide(harness: str, signals: list[Signal], exit_code: int | None, stderr: s
     sigs = [s for s in signals if not s.soft]
     if exit_code == 0 and any(s.cls == OK for s in sigs):
         return next(s for s in sigs if s.cls == OK)
+    last_final = max((i for i, s in enumerate(sigs) if s.final), default=-1)
+    sigs = [s for i, s in enumerate(sigs) if not (s.cls == RETRY and i < last_final)]   # recovered transients
     for line in stderr.splitlines()[-200:]:
         s = _first(STDERR_RULES, harness, {"stderr": line}, quota_used_pct)
         if s:

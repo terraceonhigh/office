@@ -206,6 +206,19 @@ CASES = [
     ("claude", {"signal": 11}, C.CRASH),                                 # SIGSEGV
     ("codex", {"signal": 9}, C.CRASH),                                   # OOM killer
     ("claude", {"exit": 137}, C.CRASH),                                  # SIGKILL relayed by a shell
+    # a transient the harness recovered from does not outrank the final task failure
+    ("codex", {"fixture": "codex_recovered_task.jsonl", "exit": 1}, C.TASK),
+    ("claude", {"fixture": "claude_recovered_task.jsonl", "exit": 1}, C.TASK),
+    # stderr: broad auth words count only on the harness's own error lines; clear login phrases anywhere
+    ("codex", {"exit": 1, "stderr": "WARN office tool server: upstream said 401 for GET /x\n"
+                                    "WARN oauth token refresh skipped for tool server\n"
+                                    "INFO authentication header stripped by proxy\n"}, C.TASK),
+    ("claude", {"exit": 1, "stderr": "[office] gateway replied 401\n"}, C.TASK),
+    ("claude", {"exit": 1, "stderr": "Error: authentication failed (401)\n"}, C.AUTH),
+    ("codex", {"exit": 1, "stderr": "ERROR codex: unexpected status 401 Unauthorized\n"}, C.AUTH),
+    ("codex", {"exit": 1, "stderr": "fatal: OAuth refresh token expired\n"}, C.AUTH),
+    ("claude", {"exit": 1, "stderr": "Invalid API key \u00b7 Please run /login\n"}, C.AUTH),
+    ("codex", {"exit": 1, "stderr": "You are not logged in. Run codex login.\n"}, C.AUTH),
 ]
 
 
@@ -811,3 +824,19 @@ def test_cli_caps_validated(rig, flag, value):
     assert main(["run", "do the task", "--config", str(_cfg(rig)), "--seat-dir", str(rig.seat),
                  f"{flag}={value}"]) == EXIT_USAGE
     assert not rig.launches()
+
+
+def test_recovered_transient_alone_still_retries():
+    """Without a later final event, a transient stays a retry (the stream just died)."""
+    rx = C.classify_event("codex", {"type": "error", "message": "stream disconnected before completion"}, 90)
+    assert rx.cls == C.RETRY and not rx.final
+    assert C.decide("codex", [rx], 1, "", 90).cls == C.RETRY
+    final = C.classify_event("codex", {"type": "turn.failed", "error": {"message": "context window"}}, 90)
+    assert final.final and final.cls == C.TASK
+    assert C.decide("codex", [rx, final], 1, "", 90).cls == C.TASK
+    # a transient *final* outcome is still a retry, even after an earlier one
+    final_rx = C.classify_event("codex", {"type": "turn.failed", "error": {"message": "stream disconnected"}}, 90)
+    assert C.decide("codex", [rx, final_rx], 1, "", 90).cls == C.RETRY
+    # quota and auth before the final are not dropped: only recovered transients are
+    q = C.classify_event("codex", {"type": "error", "message": "You've hit your usage limit"}, 90)
+    assert C.decide("codex", [q, final], 1, "", 90).cls == C.QUOTA

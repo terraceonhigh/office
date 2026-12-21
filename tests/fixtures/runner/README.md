@@ -23,3 +23,10 @@ Where each shape comes from (21 Dec 2026, offline):
   exact nesting is [A]. `system/api_retry` fields: [A].
 - claude usage-limit result text `"Claude AI usage limit reached|<epoch>"` and `"Invalid API key · Please run
   /login"`: [A] (historic CLI wording).
+- `codex_recovered_task.jsonl`, `claude_recovered_task.jsonl` (added 21 Dec 2026): composed from the shapes above,
+  not a single recorded run. A transient error event (codex `error` "stream disconnected", claude `assistant`
+  `error: server_error`) the harness carried on from, followed by a final task failure (`turn.failed` context
+  window, `result` `error_max_turns`). Whether a harness really emits a transient error and then keeps going in
+  one launch is [A]; the classifier must not let it outrank the final failure either way.
+- stderr lines in `tests/test_runner.py` CASES (`ERROR ...`, `Error: ...`, `WARN ...`): placeholder text in the
+  shape of a harness's own error line [A]; no stderr was recorded live.

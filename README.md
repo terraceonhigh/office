@@ -155,9 +155,9 @@ events, stderr and exit code. It is not a chain of ifs.
 | Class | Typical signal | What the runner does | Exit |
 |---|---|---|---|
 | ok | claude `result/success`, codex `turn.completed`, opencode exit 0 | done; a proactive quota reading over `--quota-used-pct` still cools the engine for later jobs | 0 |
-| retry | overloaded, 5xx, network, stream disconnected | same engine, exponential backoff, up to `--retry-max`; then fail over | |
+| retry | overloaded, 5xx, network, stream disconnected (unless the turn then ended some other way: a recovered transient never outranks the final outcome) | same engine, exponential backoff, up to `--retry-max`; then fail over | |
 | quota | usage limit, `rate_limit_event` rejected | cool until the reported reset (else `--quota-cooldown-s`); fail over | |
-| auth | 401, not logged in, `authentication_failed`, billing | cool `--auth-cooldown-s`, alert the sponsor, fail over | |
+| auth | 401, not logged in, `authentication_failed`, billing (on stderr: login phrases anywhere, broad words such as 401 or oauth only on the harness's own `Error:`/`ERROR`/`fatal:` lines [A]) | cool `--auth-cooldown-s`, alert the sponsor, fail over | |
 | config | unknown flag, binary missing, exit 126/127 | stop and alert, no failover | 2 |
 | task | the model's own failure, or anything unexplained | report, no failover | 1 |
 | hung | no event for `--liveness-s` (default 1200 s) | kill the process group, retry once, then fail over. If the success result was already seen, it is ok, not a rerun | |

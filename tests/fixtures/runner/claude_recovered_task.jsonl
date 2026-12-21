@@ -1,0 +1,5 @@
+{"type":"system","subtype":"init","session_id":"SESSION","model":"MODEL","tools":["mcp__office__bash"],"mcp_servers":[{"name":"office","status":"connected"}]}
+{"type": "assistant", "message": {"id": "MSG", "type": "message", "role": "assistant", "model": "<synthetic>", "content": [{"type": "text", "text": "TEXT"}]}, "error": "server_error", "session_id": "SESSION"}
+{"type":"system","subtype":"api_retry","attempt":1,"max_retries":10,"retry_delay_ms":600,"error_status":529,"error":"server_error","session_id":"SESSION"}
+{"type":"assistant","message":{"id":"MSG","type":"message","role":"assistant","model":"MODEL","content":[{"type":"text","text":"TEXT"}],"stop_reason":"end_turn"},"session_id":"SESSION"}
+{"type": "result", "subtype": "error_max_turns", "is_error": true, "duration_ms": 1, "num_turns": 1, "result": "", "session_id": "SESSION", "total_cost_usd": 0, "usage": {"input_tokens": 1, "output_tokens": 1}}

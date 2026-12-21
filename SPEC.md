@@ -703,7 +703,14 @@ DESIGN section 9. `python -m runner check [--config FILE]` and `python -m runner
 - **Restart prompt.** After a failover the prompt is prefixed with `handover.md` and the last
   `--context-lines` office.bash commands, wrapped as "context, not a new instruction". NUL is stripped.
 - **Classifier** (`runner/classify.py`): rule tables over JSON events, stderr and exit code; the first
-  match per event wins, and across hard signals the priority is config, auth, quota, retry, task.
+  match per event wins, and across hard signals the priority is config, auth, quota, crash, retry, task.
+  - A retry signal seen *before* the last turn-ending event (claude `result`, codex `turn.completed`/`turn.failed`)
+    was recovered from, so it is dropped: a codex "stream disconnected" `error` or a claude `assistant` `server_error`
+    followed by a final task failure is task, not retry. A transient final outcome is still retry.
+  - stderr also carries the MCP servers' logs, so only clear login phrases (`invalid api key`, `not logged in`,
+    `please run /login`) mean auth anywhere. The broad words (`401`, `oauth`, `authentication`, `unauthorized`,
+    `token expired`) count only on a line shaped like the harness's own error output (`Error: ...`, `ERROR ...`,
+    `fatal: ...`) [A]. Events are not narrowed: they are the harness's own.
 
   | Class | Action | Exit |
   |---|---|---|
@@ -760,8 +767,8 @@ authenticate the seat.
 - runner: `auth` does nothing at runtime; opencode may still use an OAuth in its own auth store;
 - runner: a SIGKILLed runner takes the harness with it (`PR_SET_PDEATHSIG`, Linux only), but not the harness's own
   children: an office.bash command already running when the runner dies can outlast it, and the next job;
-- runner: a recovered transient signal outranks the final task failure, and broad stderr AUTHN words
-  (`401`, `oauth`) can cause needless failover and sponsor alerts (bounded, not loops);
+- runner: the harness-error-line shape that gates broad stderr auth words is assumed [A]; a harness that prints a
+  login failure on stderr in another shape, with no event, is classed task (stop and report), not auth;
 - runner: `runner-state.json`, `.runner.lock` and `handover.md` are seat-writable, so the seat can change its
   own cooldowns or forge the end-of-context delimiter in the restart prompt;
 - deploy: `seat@.container` does not yet mount `/run/office/engines.toml`, and there is no keyproxy sidecar
