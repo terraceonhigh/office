@@ -46,6 +46,7 @@ COPY runner /opt/office/runner
 COPY launchers /opt/office/launchers
 RUN install -m 0755 /opt/office/office_bash/office /usr/local/bin/office \
  && ln -s /opt/office/launchers/office-launch /usr/local/bin/office-launch \
+ && ln -s /opt/office/launchers/office-seat-login /usr/local/bin/office-seat-login \
  && printf '#!/bin/sh\ncd / || exit 70\nexec python3 -s -P -m runner "$@"\n' > /usr/local/bin/office-runner \
  && chmod 0755 /usr/local/bin/office-runner /opt/office/launchers/office-launch /opt/office/launchers/office-seat-login \
  && find /opt/office -name __pycache__ -prune -exec rm -rf {} + \

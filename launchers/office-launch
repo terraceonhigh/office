@@ -162,7 +162,8 @@ for c in (os.path.join(pkg, "node_modules", "@openai", plat, "vendor", triple, "
         -c 'mcp_servers.office.default_tools_approval_mode="approve"' \
         -c "mcp_servers.office.tool_timeout_sec=$(( ${OFFICE_BASH_MAX_TIMEOUT_S:-900} + 60 ))" \
         -c 'mcp_servers.office.env_vars=["PYTHONPATH","PYTHONSAFEPATH","PYTHONNOUSERSITE","PYTHONDONTWRITEBYTECODE","OFFICE_SEAT","OFFICE_SEAT_ROOT","OFFICE_GATEWAY_URL","OFFICE_SEAT_JWT_FILE","OFFICE_BASH_TIMEOUT_S","OFFICE_BASH_MAX_TIMEOUT_S","HTTPS_PROXY","HTTP_PROXY","NO_PROXY","https_proxy","http_proxy","no_proxy"]' \
-        -c 'approval_policy="never"'
+        -c 'approval_policy="never"' -c 'web_search="disabled"'
+    # web_search: codex's search runs on OpenAI's side, past the seat's egress allow-list; off.
     # Checked live 21 Dec 2026 with codex 0.179.0 and a real model in a seat: codex starts MCP servers with a
     # cleared environment, so without env_vars `python3 -m office_bash.server` found no module and the Office tool
     # silently never appeared; and its built-in shell (shell_tool, unified_exec) was what the model used instead.
