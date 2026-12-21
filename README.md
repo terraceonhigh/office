@@ -342,6 +342,10 @@ The config shape is in `tickets/example.toml`, with every key described in `tick
 them, by group. Jira's system webhooks carry no groups [A]; an Automation body has to add them. Events from anyone
 else are ignored.
 
+Entries are namespaced by the endpoint the event arrived on, as `jira:<accountId>`, `github:<login>`,
+`linear:<id>` or `generic:<id>`, and the same applies to groups. A GitHub login that happens to equal a Jira
+account id is therefore not a dispatcher.
+
 Only the labels added in this event count: the Jira changelog diff, GitHub's `label`, Linear's `updatedFrom` [A], or
 `added_labels` in the generic and Automation bodies. A payload that can't say which labels it added is ignored
 unless `allow_unattributed = true`.
@@ -368,7 +372,8 @@ Other details:
 - The secret file must be a regular file owned by the adapter, mode 0600, holding 16 to 4096 bytes.
 - Repeated delivery ids (`X-GitHub-Delivery`, `X-Atlassian-Webhook-Identifier` [A], `X-Office-Delivery`) are
   dropped.
-- At most 32 requests are in flight at once.
+- At most 32 requests are in flight at once and at most 128 connections are open. The request line, headers and
+  body together must arrive within `request_timeout_s`, so a client that trickles headers is cut off.
 - The config refuses relative paths, and any engines file, JWT, secret or state directory that resolves into a seat
   folder (symlinks included).
 - Jira Automation's "Send web request" cannot compute an HMAC [A]. Use a system webhook with a secret, or a signing

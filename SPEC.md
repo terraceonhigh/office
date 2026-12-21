@@ -769,4 +769,12 @@ authenticate the seat.
 - tickets: label provenance needs every label change sent to the adapter; a removal it never sees, then a re-add by
   a non-dispatcher, still counts as vouched for;
 - tickets: a stale entry is detected by its owner's pid; pid reuse can keep one alive (it then blocks that ticket);
+- tickets: one shared secret for every endpoint, and the MAC covers the body, not the path. Shapes are disjoint, so
+  a signed body replayed to another path is a 400, but per-endpoint secrets would be stronger;
+- tickets: at `job_timeout_s` the runner's process group is killed, but the harness runs in its own session and the
+  runner has no SIGTERM handler, so the harness can outlive it (the runner risk above). Killing a `podman exec`
+  client may not stop the process inside the container [A];
+- tickets: the lock probe holds a shared flock for an instant, so a runner started by hand at that same instant
+  exits 4 (busy);
+- tickets: after a restart, a job left running is labelled needs-human even if its runner is still alive;
 - tickets: the vendor payload shapes and signature headers marked [A] in `tickets/parse.py` are unverified.

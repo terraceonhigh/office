@@ -9,7 +9,8 @@ Per request, in this order, and nothing is parsed before the signature checks ou
      `sha256=<hex>` or bare hex. Missing or wrong: 401 with no detail;
   4. strict JSON and the shape's parser (400 on anything unexpected; nothing runs);
   5. the dispatcher (tickets.dispatch). A broken state file is 503: fail closed.
-At most MAX_INFLIGHT requests are handled at once (503 beyond). Logs carry method, path, status and ms only.
+At most MAX_INFLIGHT requests are handled at once (503 beyond), and at most MAX_CONNECTIONS are open (closed beyond);
+request line, headers and body together must arrive within request_timeout_s. Logs carry method, path, status and ms only.
 """
 from __future__ import annotations
 
@@ -18,6 +19,7 @@ import hashlib
 import hmac
 import json
 import re
+import socket
 import sys
 import threading
 import time
@@ -33,6 +35,32 @@ DELIVERY_HEADERS = ("X-Office-Delivery", "X-GitHub-Delivery", "X-Atlassian-Webho
 HEX64 = re.compile(r"^[0-9a-fA-F]{64}$")
 DIGITS = re.compile(r"^[0-9]{1,12}$")
 MAX_INFLIGHT = 32
+MAX_CONNECTIONS = 128
+
+
+class Server(ThreadingHTTPServer):
+    """At most MAX_CONNECTIONS open at once; beyond that a new connection is closed before a thread is spent."""
+    daemon_threads = True
+
+    def __init__(self, *a, **kw):
+        self._conns = threading.BoundedSemaphore(MAX_CONNECTIONS)
+        super().__init__(*a, **kw)
+
+    def process_request(self, request, client_address):
+        if not self._conns.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._conns.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._conns.release()
 
 
 def signature_ok(secret: bytes, body: bytes, headers) -> bool:
@@ -65,6 +93,27 @@ def make_handler(dispatcher: Dispatcher, secret: bytes, max_body: int, timeout_s
 
         def log_message(self, fmt, *args):           # no bodies, no headers, no query strings
             pass
+
+        def setup(self):
+            super().setup()
+            # A hard deadline on the request line, headers and body together: a per-read socket timeout alone lets a
+            # client trickle one header byte at a time. Cancelled once the body is in (do_POST) or in finish().
+            self._deadline = threading.Timer(timeout_s, self._cut)
+            self._deadline.daemon = True
+            self._deadline.start()
+
+        def _cut(self):
+            try:
+                self.connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+        def finish(self):
+            self._deadline.cancel()
+            try:
+                super().finish()
+            except OSError:
+                pass
 
         def _reply(self, code: int, obj: dict) -> None:
             body = json.dumps(obj, ensure_ascii=True).encode()
@@ -124,6 +173,7 @@ def make_handler(dispatcher: Dispatcher, secret: bytes, max_body: int, timeout_s
                 if body is None:                      # too slow, or the socket failed: drop the client
                     self.close_connection = True
                     return
+                self._deadline.cancel()               # the reply may take the state lock's time (bounded, 10 s)
                 if len(body) != size:
                     return self._reply(400, {"error": "short body"})
                 if not signature_ok(secret, body, self.headers):
@@ -151,8 +201,7 @@ def build(cfg_path: str, **dispatcher_kw):
     secret = read_secret(cfg.secret_file)
     store = Store(cfg.state_dir)
     disp = Dispatcher(cfg, store, **dispatcher_kw)
-    httpd = ThreadingHTTPServer(cfg.listen, make_handler(disp, secret, cfg.max_body_bytes, cfg.request_timeout_s))
-    httpd.daemon_threads = True
+    httpd = Server(cfg.listen, make_handler(disp, secret, cfg.max_body_bytes, cfg.request_timeout_s))
     return cfg, disp, httpd
 
 

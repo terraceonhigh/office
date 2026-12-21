@@ -676,6 +676,9 @@ def test_delete_session_never_follows_symlinks(tmp_path):
     link = tmp_path / "link"
     link.symlink_to(real)
     assert X.delete_session(link, S2) == 0                       # symlinked config dir
+    mid = tmp_path / "mid"
+    mid.symlink_to(tmp_path)
+    assert X.delete_session(mid / "real", S2) == 0               # a symlink earlier on the path
     cfg2 = tmp_path / "cfg2"
     (cfg2).mkdir()
     (cfg2 / "projects").symlink_to(real / "projects")            # symlinked projects dir
@@ -723,3 +726,16 @@ def test_engine_window_reaches_office_context_list(rig):
     assert r.returncode == 0, r.stderr
     assert json.loads(r.stdout)["fill"]["window_tokens"] == 50_000      # the engine's own beats the env default
     assert X.context_fill([], env={"OFFICE_CONTEXT_WINDOW": "300000"}, window=True)["window_tokens"] == 300000
+
+
+def test_planted_forks_record_symlink_is_never_written_through(rig, tmp_path):
+    t, ids = session_with_tools()
+    t.write(rig.cfg)
+    transcripts(rig.cfg, S2, S3)
+    target = tmp_path / "outside.json"
+    target.write_text("keep")
+    (rig.seat / X.FORKS_NAME).symlink_to(target)
+    rig.steps({"events": claude_ok(S1), "write": {REQ: req("cut", ids["r1"])}},
+              {"events": claude_overloaded(S2)}, {"events": claude_ok(S3)})
+    assert rig.runner().run("do the task").status == "ok"
+    assert target.read_text() == "keep" and not (rig.seat / X.FORKS_NAME).is_symlink()

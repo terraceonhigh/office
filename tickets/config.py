@@ -14,9 +14,9 @@
     done = "agent-done:"                                 # + seat name
     human = "agent-needs-human"
 
-    [dispatchers]                                        # only their label additions count
-    users = ["5b10a2844c20165700ede21g"]
-    groups = ["agent-dispatchers"]                       # only when the payload carries the actor's groups [A]
+    [dispatchers]                                        # only their label additions count; <shape>:<id>, so a
+    users = ["jira:5b10a2844c20165700ede21g"]            # GitHub login can't pass for a Jira account id
+    groups = ["jira:agent-dispatchers"]                  # only when the payload carries the actor's groups [A]
 
     [data_classes]                                       # class -> every engine must carry at least one of these
     public = []
@@ -70,6 +70,9 @@ TOOL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 ARG = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
 PRINCIPAL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9:._@+-]{0,127}$")
 GROUP = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 :._@+-]{0,127}$")
+SOURCES = ("jira", "github", "linear", "generic")
+DISPATCH_USER = re.compile(rf"^(?:{'|'.join(SOURCES)}):[A-Za-z0-9][A-Za-z0-9:._@+-]{{0,127}}$")
+DISPATCH_GROUP = re.compile(rf"^(?:{'|'.join(SOURCES)}):[A-Za-z0-9][A-Za-z0-9 :._@+-]{{0,127}}$")
 ENV_NAME = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
 LISTEN = re.compile(r"^(?P<host>[A-Za-z0-9.:\[\]-]{1,255}):(?P<port>[0-9]{1,5})$")
 VALUE = re.compile(r"^[^\x00-\x1f\x7f]{1,128}$")
@@ -225,8 +228,8 @@ def from_dict(d) -> Config:
     disp = d.get("dispatchers", {})
     if not isinstance(disp, dict) or set(disp) - {"users", "groups"}:
         raise ConfigError("dispatchers: only users and groups")
-    users = frozenset(_str_list(disp.get("users", []), PRINCIPAL, "dispatchers.users"))
-    groups = frozenset(_str_list(disp.get("groups", []), GROUP, "dispatchers.groups"))
+    users = frozenset(_str_list(disp.get("users", []), DISPATCH_USER, "dispatchers.users (<shape>:<id>)"))
+    groups = frozenset(_str_list(disp.get("groups", []), DISPATCH_GROUP, "dispatchers.groups (<shape>:<group>)"))
     if not users and not groups:
         raise ConfigError("dispatchers: empty; nobody could dispatch (fail closed, but surely a mistake)")
 

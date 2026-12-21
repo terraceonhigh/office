@@ -5,8 +5,8 @@
     /hook/linear   Linear Issue webhook (thin) [A]
     /hook/generic  {"key", "summary", "labels", "added_labels"?, "actor": {"id", "groups"?}, "reporter"?}
 
-Anything not in the expected shape raises BadPayload (HTTP 400, nothing runs). A well-formed event that is not a
-label addition returns None (ignored). `added` is the labels THIS event added, when the payload says so (a changelog
+Anything not in the expected shape raises BadPayload (HTTP 400, nothing runs). An event that adds no label still
+yields an Event with added=() so the dispatcher can prune its label provenance; None means "not for us". `added` is the labels THIS event added, when the payload says so (a changelog
 diff, GitHub's `label`, `added_labels`); None when it cannot tell, and the dispatcher then ignores the event unless
 allow_unattributed is set. Field names marked [A] are from the vendors' docs as remembered, not checked live.
 """
@@ -132,18 +132,15 @@ def _jira(d: dict) -> Event | None:
         if not isinstance(items, list):
             raise BadPayload("changelog.items must be a list")
         diff: list = []
-        seen = False
         for it in items:
             if isinstance(it, dict) and it.get("field") == "labels":
-                seen = True
                 before, after = it.get("fromString") or "", it.get("toString") or ""
                 if not isinstance(before, str) or not isinstance(after, str) or len(after) > 64 << 10:
                     raise BadPayload("changelog fromString/toString must be strings")
                 old = set(before.split())
                 diff += [x for x in after.split() if x not in old]
-        if not seen:
-            return None                                # an update that did not touch labels
-        added = tuple(dict.fromkeys(diff))
+        added = tuple(dict.fromkeys(diff))             # () for an update that did not add labels: it still
+                                                       # tells the dispatcher which labels are on the ticket now
     elif "added_labels" in d:                          # Automation custom body, e.g. from {{fieldChange}} [A]
         added = _labels(d["added_labels"], "added_labels")
     return Event("jira", key, _summary(fields.get("summary", "")), labels, added,
@@ -151,17 +148,17 @@ def _jira(d: dict) -> Event | None:
 
 
 def _github(d: dict) -> Event | None:
-    if d.get("action") != "labeled":
-        if isinstance(d.get("action"), str) and isinstance(d.get("issue"), dict):
-            return None                                # another issue event: not ours
+    if not isinstance(d.get("action"), str) or not isinstance(d.get("issue"), dict):
         raise BadPayload("not a GitHub issues event")
     issue = _obj(d.get("issue"), "issue")
     repo = _s(_obj(d.get("repository"), "repository").get("full_name"), "repository.full_name", GH_REPO)
     n = issue.get("number")
     if isinstance(n, bool) or not isinstance(n, int) or not 0 < n < 10 ** 10:
         raise BadPayload("issue.number")
-    label = _obj(d.get("label"), "label")
-    added = (_s(label.get("name"), "label.name", max_len=MAX_LABEL_LEN),)
+    if d["action"] == "labeled":
+        added = (_s(_obj(d.get("label"), "label").get("name"), "label.name", max_len=MAX_LABEL_LEN),)
+    else:                                              # unlabeled, edited, ...: no additions, but the current
+        added = ()                                     # labels still prune what was vouched for
     sender = _obj(d.get("sender"), "sender")
     user = issue.get("user")
     return Event("github", f"{repo}#{n}", _summary(issue.get("title", "")),

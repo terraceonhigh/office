@@ -610,19 +610,36 @@ def write_forks(seat_dir: Path | str, forks: list[dict]) -> None:
         os.close(fd)
 
 
+def _open_dir_nofollow(path: str) -> int | None:
+    """An fd on an absolute directory, opened one component at a time from / with O_NOFOLLOW: a symlink anywhere on
+    the way (planted, or swapped in after a check) is refused rather than followed. None if refused or missing."""
+    dflags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | _NOFOLLOW
+    parts = [x for x in os.path.normpath(path).split(os.sep) if x]
+    try:
+        fd = os.open("/", dflags)
+    except OSError:
+        return None
+    for part in parts:
+        try:
+            nfd = os.open(part, dflags, dir_fd=fd)
+        except OSError:
+            os.close(fd)
+            return None
+        os.close(fd)
+        fd = nfd
+    return fd
+
+
 def delete_session(config_dir: Path | str, session_id: str) -> int:
     """Remove <config_dir>/projects/<dir>/<session_id>.jsonl, only regular files, never through a symlink (a
-    symlinked config dir, projects dir or project dir is refused). Returns how many files went. Sibling folders
+    symlink anywhere on the path to the projects dir, or a symlinked project dir, is refused; every component is
+    opened with O_NOFOLLOW, so a swap after a check is refused too). Returns how many files went. Sibling folders
     claude may keep for a session are left alone [A]."""
     if not is_uuid(session_id):
         return 0
-    cfg = os.path.abspath(config_dir)
-    if os.path.realpath(cfg) != os.path.normpath(cfg):
-        return 0
     dflags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | _NOFOLLOW
-    try:
-        pfd = os.open(os.path.join(cfg, "projects"), dflags)
-    except OSError:
+    pfd = _open_dir_nofollow(os.path.join(os.path.abspath(config_dir), "projects"))
+    if pfd is None:
         return 0
     name, n = f"{session_id}.jsonl", 0
     try:

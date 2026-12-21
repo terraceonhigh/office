@@ -54,7 +54,7 @@ def world(tmp_path):
                 "jwt_file": str(etc / f"{n}.jwt")}
 
     d = {"secret_file": str(etc / "secret"), "state_dir": str(state), "default_data_class": "confidential",
-         "dispatchers": {"users": [BOSS], "groups": ["dispatch"]},
+         "dispatchers": {"users": [f"jira:{BOSS}", f"generic:{BOSS}", "github:boss"], "groups": ["jira:dispatch"]},
          "data_classes": {"public": [], "confidential": ["zdr", "onprem"]},
          "gateway": {"jwt_file": str(etc / "adapter.jwt")},
          "tools": {"ticket": "jira_get", "comment": "jira_comment", "transition": "jira_move", "labels": "jira_labels"},
@@ -460,7 +460,7 @@ def test_parsers():
           "issue": {"number": 12, "title": "T", "labels": [{"name": "needs:python"}], "user": {"login": "rep"}}}
     ev = parse("github", json.dumps(gh).encode(), "abc-1")
     assert (ev.key, ev.added, ev.actor, ev.reporter, ev.delivery) == ("org/repo#12", ("needs:python",), "boss", "rep", "abc-1")
-    assert parse("github", json.dumps(dict(gh, action="opened")).encode()) is None
+    assert parse("github", json.dumps(dict(gh, action="opened")).encode()).added == ()
     lin = {"type": "Issue", "action": "update", "actor": {"id": "u1"},
            "data": {"identifier": "ENG-3", "title": "T", "labels": [{"id": "a", "name": "needs:x"}, {"id": "b", "name": "y"}]},
            "updatedFrom": {"labelIds": ["b"]}}
@@ -469,8 +469,8 @@ def test_parsers():
     j = {"webhookEvent": "jira:issue_updated", "user": {"accountId": "a"},
          "issue": {"key": "OPS-1", "fields": {"summary": "s", "labels": []}},
          "changelog": {"items": [{"field": "status", "fromString": "a", "toString": "b"}]}}
-    assert parse("jira", json.dumps(j).encode()) is None           # not a label change
-    assert parse("jira", json.dumps(j).encode(), "bad id with spaces") is None
+    ev = parse("jira", json.dumps(j).encode(), "bad id with spaces")
+    assert ev.added == () and ev.delivery is None                  # not a label addition: prunes only
 
 
 @pytest.mark.parametrize("shape,body", [
@@ -496,10 +496,9 @@ def test_bad_payloads(shape, body):
 
 @pytest.fixture
 def server(world):
-    from http.server import ThreadingHTTPServer
+    from tickets.server import Server
     disp = world.make(max_body_bytes=4096, request_timeout_s=1)
-    httpd = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(disp, SECRET, 4096, 1.0))
-    httpd.daemon_threads = True
+    httpd = Server(("127.0.0.1", 0), make_handler(disp, SECRET, 4096, 1.0))
     t = threading.Thread(target=httpd.serve_forever, daemon=True)
     t.start()
     yield httpd.server_address[1], disp
@@ -586,3 +585,98 @@ def test_signature_ok_unit():
     assert signature_ok(SECRET, b"x", {"Linear-Signature": hmac.new(SECRET, b"x", hashlib.sha256).hexdigest()})
     assert not signature_ok(SECRET, b"x", {"Linear-Signature": "zz" * 32})
     assert clean_summary("a\x00b\nc\td") == "ab c d"
+
+
+# --- regressions from the adversarial review ----------------------------------------------------------------------
+
+def gh_event(action, labels, label=None, sender="boss", n=5):
+    body = {"action": action, "sender": {"login": sender}, "repository": {"full_name": "org/repo"},
+            "issue": {"number": n, "title": "T", "labels": [{"name": x} for x in labels], "user": {"login": "r"}}}
+    if label:
+        body["label"] = {"name": label}
+    return parse("github", json.dumps(body).encode())
+
+
+def test_dispatcher_ids_are_namespaced_by_source(world):
+    disp = world.make()
+    # a GitHub user whose login equals a Jira dispatcher's account id is not a dispatcher
+    assert disp.handle(gh_event("labeled", ["needs:python"], "needs:python", sender=BOSS))["status"] == "ignored"
+    assert disp.handle(gh_event("labeled", ["needs:python"], "needs:python", sender="boss"))["status"] == "queued"
+    with pytest.raises(TC.ConfigError):
+        TC.from_dict(dict(world.raw, dispatchers={"users": [BOSS]}))
+    with pytest.raises(TC.ConfigError):
+        TC.from_dict(dict(world.raw, dispatchers={"users": ["gitlab:x"]}))
+
+
+def test_unlabeled_event_prunes_provenance(world):
+    disp = world.make()
+    disp.handle(gh_event("labeled", ["data:public"], "data:public"))                    # vouched
+    disp.handle(gh_event("unlabeled", [], sender="someone"))                            # removed by anyone
+    disp.handle(gh_event("labeled", ["data:public"], "data:public", sender="someone"))  # re-added: not vouched
+    out = disp.handle(gh_event("labeled", ["data:public", "needs:web"], "needs:web"))
+    assert out["status"] == "unroutable"                                                # default class again
+
+
+def test_a_crashing_spawn_never_leaves_the_ticket_stuck(world):
+    disp = world.make()
+
+    def boom(*a):
+        raise RuntimeError("launcher exploded")
+
+    disp.spawn = boom
+    disp.handle(jira())
+    disp.drain()
+    assert any(c[1].get("add") == ["agent-needs-human"] for c in world.calls)
+    with disp.store.tx() as d:
+        assert d["tickets"] == {}
+    assert disp.handle(jira())["status"] == "queued"                                   # can be dispatched again
+
+
+def test_header_trickle_is_cut_at_the_deadline(server):
+    port, _ = server
+    s = socket.create_connection(("127.0.0.1", port), timeout=10)
+    t0 = time.monotonic()
+    s.sendall(b"POST /hook/generic HTTP/1.1\r\n")
+    got = b""
+    try:
+        for i in range(60):                                      # one header line every 0.1 s, never finishing
+            s.sendall(f"X-Pad-{i}: a\r\n".encode())
+            time.sleep(0.1)
+    except OSError:
+        pass
+    try:
+        got = s.recv(200)
+    except OSError:
+        pass
+    assert got == b"" and time.monotonic() - t0 < 5
+    s.close()
+
+
+def test_connection_cap(world, monkeypatch):
+    from tickets import server as SV
+    monkeypatch.setattr(SV, "MAX_CONNECTIONS", 2)
+    disp = world.make()
+    httpd = SV.Server(("127.0.0.1", 0), make_handler(disp, SECRET, 4096, 5.0))
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    port = httpd.server_address[1]
+    try:
+        idle = [socket.create_connection(("127.0.0.1", port), timeout=10) for _ in range(2)]
+        time.sleep(0.3)
+        third = socket.create_connection(("127.0.0.1", port), timeout=10)
+        t0 = time.monotonic()
+        assert third.recv(10) == b"" and time.monotonic() - t0 < 2     # closed at once, no thread spent
+        for c in idle + [third]:
+            c.close()
+        time.sleep(0.3)
+        assert post(port, "/hook/generic", GOOD, {"X-Office-Signature": sign(GOOD)})[0] == 202   # slots come back
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_huge_numbers_and_label_floods_are_bad_payloads():
+    with pytest.raises(BadPayload):
+        parse("github", b'{"action": "labeled", "issue": {"number": ' + b"9" * 5000 + b'}}')
+    flood = json.dumps({"key": "K-1", "labels": ["x"] * 201, "actor": {"id": "a"}}).encode()
+    with pytest.raises(BadPayload):
+        parse("generic", flood)

@@ -7,8 +7,8 @@ default_data_class = "confidential"             # a ticket with no data: label i
 # allow_unattributed = false
 
 [dispatchers]
-users = ["5b10a2844c20165700ede21g"]
-groups = ["agent-dispatchers"]
+users = ["jira:5b10a2844c20165700ede21g"]      # <shape>:<id>: jira, github, linear or generic
+groups = ["jira:agent-dispatchers"]
 
 [data_classes]
 public = []

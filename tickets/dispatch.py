@@ -198,9 +198,10 @@ class Dispatcher:
     # --- the decision ---------------------------------------------------------------------------------------------
 
     def is_dispatcher(self, ev: Event) -> bool:
-        if ev.actor and ev.actor in self.cfg.dispatcher_users:
+        """Ids are namespaced by the shape the event came in on, so one system's id can't pass for another's."""
+        if ev.actor and f"{ev.source}:{ev.actor}" in self.cfg.dispatcher_users:
             return True
-        return bool(ev.groups and set(ev.groups) & self.cfg.dispatcher_groups)
+        return bool(ev.groups and {f"{ev.source}:{g}" for g in ev.groups} & self.cfg.dispatcher_groups)
 
     def _routing_label(self, x: str) -> bool:
         c = self.cfg
@@ -277,23 +278,28 @@ class Dispatcher:
                 return
             e["status"], e["since"] = "running", self.clock()
             seat, job = self.cfg.seat(e["seat"]), dict(e["job"])
-        self.audit("job_start", actor=seat.name, ticket=key, subject=job.get("subject"), reporter=job.get("reporter"))
-        self.run_actions(self.start_actions(seat, key), key, seat.name)
-        prompt = build_prompt(self.cfg, key, job.get("summary", ""))
         rc: int | None = -1
-        for attempt in range(self.cfg.max_busy_retries + 1):
+        try:                                    # whatever happens, the ticket is labelled and its entry released
+            self.audit("job_start", actor=seat.name, ticket=key, subject=job.get("subject"),
+                       reporter=job.get("reporter"))
+            self.run_actions(self.start_actions(seat, key), key, seat.name)
+            prompt = build_prompt(self.cfg, key, job.get("summary", ""))
+            for attempt in range(self.cfg.max_busy_retries + 1):
+                try:
+                    rc = self.spawn(seat, prompt, runner_env(seat, key, job.get("subject")), self.cfg.job_timeout_s)
+                except Exception as x:          # noqa: BLE001 - any failure to run is a failed job, never a stuck one
+                    self.audit("job_error", actor=seat.name, ticket=key, detail=type(x).__name__)
+                    rc = -1
+                if rc != 4 or attempt == self.cfg.max_busy_retries:
+                    break
+                self.sleep(self.busy_backoff_s * (attempt + 1))     # someone else holds the seat: wait, retry
+        finally:
             try:
-                rc = self.spawn(seat, prompt, runner_env(seat, key, job.get("subject")), self.cfg.job_timeout_s)
-            except (OSError, ValueError) as x:
-                self.audit("job_error", actor=seat.name, ticket=key, detail=type(x).__name__)
-                rc = -1
-            if rc != 4 or attempt == self.cfg.max_busy_retries:
-                break
-            self.sleep(self.busy_backoff_s * (attempt + 1))         # someone else holds the seat: wait, retry
-        self.audit("job_end", actor=seat.name, ticket=key, subject=job.get("subject"), exit=rc,
-                   result=RUNNER_EXITS.get(rc, "timeout" if rc is None else "error"))
-        self.run_actions(self.end_actions(seat, key, rc, job.get("remove", [])), key, seat.name)
-        self._finish(key)
+                self.audit("job_end", actor=seat.name, ticket=key, subject=job.get("subject"), exit=rc,
+                           result=RUNNER_EXITS.get(rc, "timeout" if rc is None else "error"))
+                self.run_actions(self.end_actions(seat, key, rc, job.get("remove", [])), key, seat.name)
+            finally:
+                self._finish(key)
 
     def _finish(self, key: str) -> None:
         with self.store.tx() as d:
