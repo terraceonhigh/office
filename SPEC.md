@@ -38,7 +38,7 @@ What `ExtMcp` gives the plugin (`crates/protos/proto/ext_mcp.proto`,
 - Returns one of:
   - `Pass`;
   - `mutated`;
-  - `AuthorizationError{code, reason, mcp_error}`. `mcp_error` is an explicit JSON-RPC error payload that "overrides the code-derived default", so the client gets structured data back.
+  - `AuthorizationError{code, reason, mcp_error}`. The proto calls `mcp_error` "an explicit JSON-RPC error payload", but **live on v1.8.1** (and in its source, `guardrails/client.rs` `translate_error` plus `mcp/mod.rs` `jsonrpc_error_body`) it behaves like this for `tools/call`: code `PERMISSION_DENIED`, `RESOURCE_EXHAUSTED` or `INVALID` becomes a `CallToolResult` with `isError` and the reason as its only text, and `mcp_error` is dropped. Only code `UNKNOWN` comes back as a JSON-RPC error: `{code: -32603, message: reason, data: <mcp_error JSON>}`. The gate therefore answers every non-allow verdict with `UNKNOWN` and puts the data object itself in `mcp_error` (section 3.6).
 - `CheckResponse(McpResponse)`, run on responses for the methods configured. `"*/list": response` is a supported pattern (a unit test in `guardrails/mod.rs`), so the plugin *could* filter `tools/list` results. v1 doesn't configure it (section 3.6).
 - **The tool name is the resolved upstream name.** `session.rs` sets `ctr.params.name = tn` before `authorize_with_ctx`. So the gate sees `(service_names[0], upstream_tool_name)`, not the multiplexed name the seat typed.
 - **`failureMode` defaults to `failClosed`** (`guardrails/mod.rs`, `enum FailureMode`, `#[default] FailClosed`). We still set it explicitly, and `deploy/check_config.py` requires it.
@@ -52,16 +52,36 @@ out at 10 s, and harness MCP clients have their own per-call timeouts. So the de
 **deny-pending plus client retry**:
 
 1. The gate records a pending approval.
-2. It answers immediately with `PERMISSION_DENIED`, carrying
-   `mcp_error = {code: -32001, message: "approval pending", data: {status: "pending", approval_id, request_hash, expires_at}}`.
+2. It answers immediately with an `AuthorizationError` (code `UNKNOWN`, reason `approval pending`) carrying
+   `mcp_error = {status: "pending", gate_code: -32001, approval_id, request_hash, expires_at}`. The seat receives
+   the JSON-RPC error `{code: -32603, message: "approval pending", data: <that object>}` (verified live, v1.8.1).
 3. The `office` CLI inside the seat sees `status: pending`. It waits and re-submits the **identical**
    call within the timeout the model set for its `office.bash` command.
 4. When the hash matches an approved, unexpired, unconsumed approval, the gate consumes it and
    returns `Pass`. This happens atomically, in the same transaction as the audit row.
 
 The "hold" is therefore the client blocking, never an open gateway connection. This also keeps
-Phase 0's outage rule ("Seats say so and don't hang"). That the client receives `mcp_error`
-verbatim is per the proto comment; checking it end to end is a deploy smoke test [A].
+Phase 0's outage rule ("Seats say so and don't hang"). Checked end to end against the v1.8.1 binary in
+`tests/test_live_agentgateway.py` (opt-in: `OFFICE_SMOKE=1`, `OFFICE_AGENTGATEWAY_BIN`).
+
+**Also seen in the live smoke (v1.8.1, git b22a72a):**
+- **Guardrails run before `mcpAuthorization`** (`mcp/session.rs`: "run guardrails before other policies"). A seat
+  that calls a hidden tool by name reaches the gate first; the gate denies it (default deny) and audits the attempt.
+  With no guardrail, `mcpAuthorization` alone answers `-32602 unknown resource`. Hiding in `tools/list` works.
+- The gate sees the resolved upstream name and `service_names = [target]` under `prefixMode: always`; the exposed
+  name is `<target>_<tool>`.
+- agentgateway adds `"_meta": {}` to the params it forwards upstream; the gate accepts an empty `_meta`.
+- Gate down: `{code: -32603, message: "guardrail check failed"}` with no data; `office` exits 2 (denied), and nothing
+  reaches upstream.
+- `mcp.port` is deprecated and listens on every interface. Use `gateways.<name>.{port, bindAddress}` with
+  `mcp.gateways`. The stats (15020) and readiness (15021) listeners bind `[::]` unless `config.statsAddr` /
+  `config.readinessAddr` are set; `deploy.check_config` requires all three management addresses to be loopback,
+  `unix:` or `off`.
+- With a writable config file and no session key, agentgateway generates `config.session.key` and **rewrites the
+  config file** (as YAML) to store it. Mount the config read-only and pass `SESSION_KEY` (64 hex chars) in the
+  environment from a secret file.
+- The default `jwtAuth` JWKS is read from the file at start; a JWT signed by another key gets HTTP 401, and nothing
+  reaches the gate.
 
 **Licence and size:**
 - agentgateway is **Apache-2.0**. It runs unmodified as a separate binary or container and is not vendored.
@@ -484,11 +504,15 @@ belong to the host.
   | Verdict | Response |
   |---|---|
   | allow | `Pass{}` |
-  | deny | `AuthorizationError{code: PERMISSION_DENIED, reason, mcp_error: {"code": -32003, "message": reason, "data": {"status": "denied", "request_hash"}}}` |
-  | pending | `AuthorizationError{code: PERMISSION_DENIED, reason: "approval pending", mcp_error: {"code": -32001, "message": "approval pending", "data": {"status": "pending", "approval_id", "request_hash", "expires_at"}}}` |
-  | cap exceeded | `RESOURCE_EXHAUSTED`, `status: "denied"` |
+  | deny | `AuthorizationError{code: UNKNOWN, reason, mcp_error: {"status": "denied", "gate_code": -32003, "request_hash"}}` |
+  | pending | `AuthorizationError{code: UNKNOWN, reason: "approval pending", mcp_error: {"status": "pending", "gate_code": -32001, "approval_id", "request_hash", "expires_at"}}` |
+  | cap exceeded | as deny, plus `"cap_exceeded": true` |
 
-- Any exception in the handler returns `PERMISSION_DENIED` (fail closed). The gateway's `failClosed` covers the case where the gate is down.
+  The code is always `UNKNOWN` because that is the only code agentgateway v1.8.1 returns as a JSON-RPC error with
+  `mcp_error` as its `data` (section 0.1); the others become a plain `isError` tool result and lose the data. The
+  seat sees `{code: -32603, message: reason, data: mcp_error}`, and `office` reads `data.status`.
+
+- Any exception in the handler returns a deny (fail closed). The gateway's `failClosed` covers the case where the gate is down.
 - The proto is vendored at `gate/_vendor/agentgateway/ext_mcp.proto`. Stubs are generated at build time with `grpcio-tools` (Apache-2.0); they are not committed.
 - Approver surface:
   - `gate/approve_cli.py`: `office-gate list|show|approve|reject` on the gate host.
@@ -516,7 +540,9 @@ belong to the host.
 - **`deploy/seat.env.example`**: see section 5.
 - **`deploy/policies/*.toml`**: at least one example seat policy in section 3.3 format. The example gateway config must pass `check` against these files.
 - **`deploy/agentgateway/config.example.json`** (JSON, which is valid YAML):
-  - `mcp.port`;
+  - `gateways.office = {port: 3000, bindAddress}` and `mcp.gateways: "office"` (`mcp.port` is deprecated and binds
+    every interface);
+  - `config.adminAddr`, `config.statsAddr`, `config.readinessAddr` on loopback (or `unix:`/`off`);
   - `mcp.policies.jwtAuth` with `mode: "strict"` (agentgateway's default is `optional`, `http/jwt.rs`), `issuer: "office"`, `audiences: ["office-gateway"]` and `jwks.file`;
   - `mcp.policies.mcpAuthorization.rules`, one rule per (seat, target), in exactly this form: `jwt.sub == "<seat>" && mcp.tool.target == "<target>" && mcp.tool.name in ["a", "b"]`;
   - `mcp.policies.mcpGuardrails.processors` holding exactly one processor:
@@ -534,7 +560,10 @@ belong to the host.
     - the `mcpAuthorization.rules` set equals `cel_rules(policies)`, so a forbidden tool can't be allowed;
     - exactly one remote guardrail processor exists, with `failureMode == "failClosed"`, `methods["tools/call"]` including the request phase, and `metadata.actor == "jwt.sub"`;
     - no processor of kind `expression` has `transform`;
-    - no guardrail has `failOpen`.
+    - no guardrail has `failOpen`;
+    - the gate processor's `host` is a loopback `ip:port` (default `127.0.0.1:9070`), with no `service`/`backend`;
+    - the three management addresses are loopback, `unix:` or `off`; top-level `gateways` carry only `port` and
+      `bindAddress`, and `mcp.gateways` names one of them.
   - CLI: `python -m deploy.check_config CONFIG.json POLICY_DIR`, exit 1 on problems. This is v1's `office policy check`.
 - Freezing a seat: delete or rotate its JWT (`/etc/office/seats/<seat>.jwt`) and its JWKS entry, then reload the gateway. That's one documented line in the README; there is no command.
 
@@ -652,6 +681,7 @@ Run from the repo root as `(ulimit -c 0; ulimit -v 4000000; timeout 600 nice -n 
 | runner | `tests/test_runner.py` (fake `claude`/`codex` replaying `tests/fixtures/runner/*.jsonl`) |
 | keyproxy | `tests/test_keyproxy.py` (loopback upstream only) |
 | whole path | `tests/test_e2e.py` |
+| live gateway (opt-in) | `tests/test_live_agentgateway.py`: `OFFICE_SMOKE=1 OFFICE_AGENTGATEWAY_BIN=/path/to/agentgateway` (checked with v1.8.1 linux-amd64, sha256 `69ed119d…bb191`); needs the `openssl` CLI; loopback only |
 | tickets | `tests/test_tickets.py` (loopback HTTP only; fake runner and `office`) |
 
 ## 9. runner (engines and failover)
@@ -768,8 +798,11 @@ authenticate the seat.
 
 ## 11. Open risks
 
-- the `mcp_error` passthrough is unverified end to end;
-- the multiplexed-name prefix form is unverified;
+- (Resolved 21 Dec 2026, live on agentgateway v1.8.1: the `mcp_error` passthrough, which works only with code
+  `UNKNOWN`, and the multiplexed-name prefix form. See section 0.1.)
+- an upstream tool server that returns a JSON-RPC error with `data.status == "pending"` makes `office call --wait`
+  re-send the call, which runs that tool again. Tool servers are operator-run, but don't point the gateway at one
+  you don't trust;
 - the seat can read its own JWT;
 - the opencode flags and config schema are unverified [A]: `office.json` mixes `providers` (current docs)
   with the older `tools`/`permission` keys, so built-ins-off for opencode seats is unproven;

@@ -10,8 +10,9 @@ An open-source control plane for AI agent seats.
 See [docs/DESIGN.md](docs/DESIGN.md) for the full design, [docs/V1-SCOPE.md](docs/V1-SCOPE.md) for what v1 builds,
 and [SPEC.md](SPEC.md) for the contract each component is built and tested against.
 
-Status: v1 is built and tested offline. It has not yet been smoke-tested against a live agentgateway, a Podman host
-or a harness.
+Status: v1 is built and tested offline. The gateway path (agentgateway v1.8.1, the gate over ExtMcp, the `office`
+CLI) has been smoke-tested live on loopback (`tests/test_live_agentgateway.py`, opt-in). It has not yet run on a
+Podman host or under a real harness.
 
 ## How a call flows
 
@@ -24,8 +25,9 @@ harness (claude / codex / opencode, built-in tools off)
                       └─ upstream tool server   (its secrets live here, never in a seat)
 ```
 
-A gated call is never held open. The gate records a pending approval and answers `-32001 approval pending` with the
-`approval_id` and `request_hash`. `office call --wait S` re-sends the identical call until one of three things
+A gated call is never held open. The gate records a pending approval and answers `approval pending` with the
+`approval_id` and `request_hash` (through agentgateway v1.8.1 the seat sees JSON-RPC error `-32603` whose `data`
+holds them, `gate_code: -32001`; SPEC 0.1). `office call --wait S` re-sends the identical call until one of three things
 happens: a human approves that exact hash, the call is denied, or the wait runs out (exit 3). An approval is
 consumed by the one call it allowed.
 
@@ -51,6 +53,8 @@ python3 -m venv .venv
    `mcpAuthorization.rules` that `deploy.check_config.cel_rules` renders. Then run
    `python -m deploy.check_config CONFIG.json /etc/office/policies` until it prints `ok`. Re-run it after every
    policy change: it is v1's `office policy check`.
+   Run agentgateway with the config file read-only and `SESSION_KEY=<64 hex chars>` in its environment; with a
+   writable file and no key it rewrites the file to store a generated one.
 3. **Seat keys.** Issue each seat a JWT with `iss: office`, `aud: office-gateway`, `sub: <seat>` and an optional
    `office_subject`. Put the public key in the gateway's JWKS file and the token in
    `/etc/office/seats/<seat>.jwt` (mode 0600).
@@ -267,9 +271,14 @@ So the file was left as it is. With the opencode release the seat image actually
 - It does not ship the seat image, a pod unit for agentgateway and the gate, or a JWT issuer. Those are host
   deployment work.
 - In-seat cwd confinement and the env filter are not security boundaries: `cd /` works.
-- It has not been smoke-tested live. Still unverified:
-  - that agentgateway passes `mcp_error` through verbatim;
-  - that no client or gateway adds `_meta` keys other than `progressToken` (the gate denies any other);
+- Verified live on loopback with agentgateway v1.8.1 (`OFFICE_SMOKE=1 OFFICE_AGENTGATEWAY_BIN=... pytest
+  tests/test_live_agentgateway.py`): per-seat tool hiding; a forged JWT gets 401; pending, approve, exactly one
+  upstream run and replay refused; gate down means denied; count caps across sessions; loopback-only listeners.
+  agentgateway keeps `mcp_error` only for code `UNKNOWN` (SPEC 0.1), runs the gate *before* its `mcpAuthorization`
+  rules (a hidden tool called by name is denied and audited by the gate), adds `"_meta": {}` upstream, and rewrites
+  a writable config file to store a generated session key (mount it read-only and set `SESSION_KEY`). Still
+  unverified:
+  - that no harness MCP client adds `_meta` keys other than `progressToken` (the gate denies any other);
   - the opencode flags;
   - the egress hosts that subscription logins need.
 

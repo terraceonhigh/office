@@ -5,8 +5,16 @@ agentgateway's remote guardrail processor speaks gRPC only, so a gRPC server is 
 these are the reference Python implementations. Stubs are generated at build time from the vendored
 proto (`python -m gate.build_stubs`, needs grpcio-tools, Apache-2.0).
 
-Fail closed: any exception in a handler answers PERMISSION_DENIED. CheckResponse is not configured
-in v1 and is left UNIMPLEMENTED, which the gateway's failClosed turns into a deny if ever wired.
+Fail closed: any exception in a handler answers a deny. CheckResponse is not configured in v1 and is left
+UNIMPLEMENTED, which the gateway's failClosed turns into a deny if ever wired.
+
+Every verdict other than allow is an AuthorizationError with code UNKNOWN, on purpose. Checked live against
+agentgateway v1.8.1 (and its source, crates/agentgateway/src/mcp/{guardrails/client.rs translate_error, mod.rs
+jsonrpc_error_body}): for tools/call, a rejection whose code is PERMISSION_DENIED, RESOURCE_EXHAUSTED or INVALID is
+turned into a CallToolResult with isError and the reason as its only text, and mcp_error is dropped. Only UNKNOWN
+(mapped to JSON-RPC -32603) is returned as a JSON-RPC error, with message = reason and data = the mcp_error JSON.
+So mcp_error carries the `data` object itself ({"status": "pending" | "denied", "gate_code", ...}), which is what
+the `office` CLI reads (error.data.status).
 
 Config (environment):
   OFFICE_GATE_DB            SQLite file for approvals + audit (required)
@@ -47,16 +55,21 @@ DENIED_CODE = -32003
 PASS_METHODS = ("initialize", "ping")
 
 
-def _error(code, reason: str, mcp_error: dict | None = None):
-    err = pb.AuthorizationError(code=code, reason=reason)
-    if mcp_error is not None:
-        err.mcp_error = json.dumps(mcp_error, ensure_ascii=False).encode()
+# See the module docstring: UNKNOWN is the only code agentgateway 1.8.1 answers as a JSON-RPC error with our data.
+WIRE_CODE = pb.AuthorizationError.UNKNOWN
+
+
+def _error(reason: str, data: dict):
+    err = pb.AuthorizationError(code=WIRE_CODE, reason=reason)
+    err.mcp_error = json.dumps(data, ensure_ascii=False).encode()
     return pb.McpRequestResult(error=err)
 
 
-def _denied(reason: str, request_hash=None, code=pb.AuthorizationError.PERMISSION_DENIED):
-    return _error(code, reason, {"code": DENIED_CODE, "message": reason,
-                                 "data": {"status": "denied", "request_hash": request_hash}})
+def _denied(reason: str, request_hash=None, *, cap: bool = False):
+    data = {"status": "denied", "gate_code": DENIED_CODE, "request_hash": request_hash}
+    if cap:
+        data["cap_exceeded"] = True
+    return _error(reason, data)
 
 
 def _meta_str(meta: dict, key: str):
@@ -99,14 +112,11 @@ class ExtMcpService(pb_grpc.ExtMcpServicer):
             return pb.McpRequestResult(**{"pass": pb.Pass()})
         if d.verdict == "pending":
             row = self.gate.store.approval(d.approval_id) if d.approval_id else None
-            return _error(pb.AuthorizationError.PERMISSION_DENIED, "approval pending",
-                          {"code": PENDING_CODE, "message": "approval pending",
-                           "data": {"status": "pending", "approval_id": d.approval_id,
-                                    "request_hash": d.request_hash,
-                                    "expires_at": row["expires_at"] if row else None}})
-        if d.reason.startswith("cap ") and d.reason.endswith(" exceeded"):
-            return _denied(d.reason, d.request_hash, pb.AuthorizationError.RESOURCE_EXHAUSTED)
-        return _denied(d.reason, d.request_hash)
+            return _error("approval pending",
+                          {"status": "pending", "gate_code": PENDING_CODE, "approval_id": d.approval_id,
+                           "request_hash": d.request_hash, "expires_at": row["expires_at"] if row else None})
+        cap = d.reason.startswith("cap ") and d.reason.endswith(" exceeded")
+        return _denied(d.reason, d.request_hash, cap=cap)
 
 
 def _check_listen(addr: str) -> str:

@@ -216,8 +216,9 @@ class FakeClock:
 
 
 def pending(aid="a1"):
-    return {"error": {"code": -32001, "message": "approval pending",
-                      "data": {"status": "pending", "approval_id": aid, "request_hash": "h"}}}
+    # the shape agentgateway v1.8.1 returns (tests/test_live_agentgateway.py): -32603, data = the gate's mcp_error
+    return {"error": {"code": -32603, "message": "approval pending",
+                      "data": {"status": "pending", "gate_code": -32001, "approval_id": aid, "request_hash": "h"}}}
 
 
 def test_cli_resubmits_identical_call_until_allowed():
@@ -255,8 +256,10 @@ def test_cli_no_wait_returns_pending_immediately():
 def test_cli_denied_and_tool_error_and_transport_failure():
     from office_bash.cli import call_until_settled
     clk = FakeClock()
-    denied = {"error": {"code": -32003, "message": "tool not allowed", "data": {"status": "denied"}}}
+    denied = {"error": {"code": -32603, "message": "tool not allowed", "data": {"status": "denied", "gate_code": -32003}}}
     assert call_until_settled(lambda t, a: denied, "x", {}, wait_s=60, poll_s=5, sleep=clk.sleep, clock=clk) == 2
+    gate_down = {"error": {"code": -32603, "message": "guardrail check failed"}}        # failClosed, no data
+    assert call_until_settled(lambda t, a: gate_down, "x", {}, wait_s=60, poll_s=5, sleep=clk.sleep, clock=clk) == 2
     tool_err = {"result": {"content": [{"type": "text", "text": "boom"}], "isError": True}}
     assert call_until_settled(lambda t, a: tool_err, "x", {}, wait_s=60, poll_s=5, sleep=clk.sleep, clock=clk) == 1
 

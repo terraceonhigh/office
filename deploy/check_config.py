@@ -15,13 +15,33 @@ Checked against agentgateway main a0979709 / v1.8.1 (schema/config.md, crates/ag
 """
 from __future__ import annotations
 
+import ipaddress
 import json
 import sys
 from pathlib import Path
 
 from gate.policy import Policy, PolicyError
 
-GATE_HOST = "127.0.0.1:9070"
+GATE_HOST = "127.0.0.1:9070"             # the default; any loopback ip:port is accepted
+# agentgateway 1.8.1 binds stats (15020) and readiness (15021) on all interfaces unless told otherwise (seen live),
+# which in a pod on the seats' network would expose them to every seat. Each must be set to loopback, unix: or off.
+MGMT_ADDRS = ("adminAddr", "statsAddr", "readinessAddr")
+GATEWAY_KEYS = {"port", "bindAddress"}
+
+
+def _loopback_hostport(v) -> bool:
+    if not isinstance(v, str):
+        return False
+    host, sep, port = v.rpartition(":")
+    if not sep or not port.isdigit() or not 0 < int(port) < 65536:
+        return False
+    host = host[1:-1] if host.startswith("[") and host.endswith("]") else host
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 def _q(s: str) -> str:
@@ -69,12 +89,36 @@ def _check(config, policies, problems: list[str]) -> None:
         return
     # binds/routes, backends and services could carry a second path to the tool servers with its own (or no)
     # policies, which this check does not read: v1 uses the `mcp` block only, so anything else is refused.
-    for k in sorted(set(config) - {"config", "mcp"}):
+    # `gateways` only sets a port and bind address; routes attach to it only through `mcp.gateways`.
+    for k in sorted(set(config) - {"config", "mcp", "gateways"}):
         problems.append(f"top-level key {k!r} is not allowed (v1 routes everything through the checked `mcp` block)")
+    cfg = config.get("config", {})
+    if not isinstance(cfg, dict):
+        problems.append("config: not an object")
+        cfg = {}
+    for k in MGMT_ADDRS:
+        v = cfg.get(k)
+        if v is None:
+            problems.append(f"config.{k}: must be set to a loopback ip:port, unix:PATH or off "
+                            f"(agentgateway's default may listen on every interface)")
+        elif not (v == "off" or (isinstance(v, str) and v.startswith("unix:")) or _loopback_hostport(v)):
+            problems.append(f"config.{k}: {v!r} is not loopback, unix: or off")
     mcp = _get(config, "mcp")
     if not isinstance(mcp, dict):
         problems.append("mcp: missing")
         return
+    gws = config.get("gateways")
+    if gws is not None:
+        if not isinstance(gws, dict) or not gws:
+            problems.append("gateways: must be a non-empty object")
+            gws = {}
+        for name, g in gws.items():
+            if not isinstance(g, dict) or set(g) - GATEWAY_KEYS or not isinstance(g.get("port"), int):
+                problems.append(f"gateways.{name}: only an integer port and a bindAddress are allowed")
+        if mcp.get("gateways") not in gws:
+            problems.append("mcp.gateways: must name one of the top-level gateways")
+    elif not isinstance(mcp.get("port"), int):
+        problems.append("mcp: needs gateways (with a bindAddress) or the deprecated port")
     pols = _get(mcp, "policies")
     if not isinstance(pols, dict):
         problems.append("mcp.policies: missing")
@@ -132,8 +176,9 @@ def _check(config, policies, problems: list[str]) -> None:
             problems.append("gate processor: metadata.actor must be exactly 'jwt.sub'")
         elif md.get("subject", "jwt.office_subject") != "jwt.office_subject":
             problems.append("gate processor: metadata.subject must be absent or exactly 'jwt.office_subject'")
-        if p.get("host") != GATE_HOST:
-            problems.append(f"gate processor: host must be {GATE_HOST} (the gate listens on loopback only)")
+        if not _loopback_hostport(p.get("host")) or any(k in p for k in ("service", "backend")):
+            problems.append(f"gate processor: host must be a loopback ip:port such as {GATE_HOST}, with no "
+                            f"service or backend (the gate listens on loopback only)")
     if "failOpen" in json.dumps(pols.get("mcpGuardrails", {})):
         problems.append("mcpGuardrails: failOpen is not allowed")
 

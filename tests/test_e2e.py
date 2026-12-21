@@ -4,8 +4,10 @@ A fake seat drives the real office.bash stdio server (a child process). Its bash
 (another child process), which speaks MCP streamable HTTP to a stand-in for agentgateway on 127.0.0.1 (no outside
 network). The stand-in does only what agentgateway does for Office: it maps the bearer JWT to `sub` itself (never
 from the body), hides tools the seat's policy doesn't list, splits `<target>_<tool>` on the first `_`, hands the raw
-params to the real gate.extmcp_server.ExtMcpService with metadata {actor: jwt.sub}, turns an AuthorizationError's
-mcp_error into the JSON-RPC error, and on Pass runs a fake upstream tool that counts its calls. The gate uses the
+params to the real gate.extmcp_server.ExtMcpService with metadata {actor: jwt.sub}, translates an AuthorizationError
+the way agentgateway v1.8.1 does (checked live, tests/test_live_agentgateway.py: code UNKNOWN -> JSON-RPC error
+-32603 with message = reason and data = mcp_error; any other code on tools/call -> an isError tool result carrying
+only the reason), and on Pass runs a fake upstream tool that counts its calls. The gate uses the
 shipped example policy (deploy/policies/researcher.toml) and a real SQLite store; the human's yes goes through the
 real approver CLI (gate.approve_cli). SPEC sections 0.1, 2, 3, invariants 2, 3, 9, 11.
 
@@ -100,7 +102,12 @@ class FakeGateway:
                                  mcp_request=json.dumps(upstream_params).encode())
         res = self.service.CheckRequest(req, None)
         if res.WhichOneof("result") == "error":
-            return {"jsonrpc": "2.0", "id": mid, "error": json.loads(res.error.mcp_error)}
+            e = res.error
+            if e.code != self.pb.AuthorizationError.UNKNOWN:          # agentgateway 1.8.1 tool_error_body
+                return ok({"content": [{"type": "text", "text": e.reason}], "isError": True})
+            data = json.loads(e.mcp_error) if e.HasField("mcp_error") else None
+            return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32603, "message": e.reason,
+                                                           **({"data": data} if data is not None else {})}}
         assert res.WhichOneof("result") == "pass", res
         self.upstream_calls.append((target, tool, upstream_params.get("arguments")))
         return ok({"content": [{"type": "text", "text": f"upstream {target}.{tool} ran"}], "isError": False})

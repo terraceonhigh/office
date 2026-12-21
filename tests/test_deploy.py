@@ -63,12 +63,34 @@ def test_check_flags_a_forbidden_tool_added_to_rules():
     lambda c: c["mcp"]["policies"]["mcpGuardrails"]["processors"][0]["metadata"].update(subject="request.headers['x-subject']"),
     lambda c: c.update(binds=[{"listeners": [{"routes": [{"backends": [{"mcp": {"targets": []}}]}]}]}]),
     lambda c: c["mcp"]["targets"].append({"name": "my_tools", "mcp": {"host": "http://127.0.0.1:7199/mcp"}}),
+    # agentgateway 1.8.1 binds stats/readiness on [::] by default (seen live): each must be set to loopback or off
+    lambda c: c["config"].pop("statsAddr"),
+    lambda c: c["config"].pop("readinessAddr"),
+    lambda c: c["config"].update(adminAddr="0.0.0.0:15000"),
+    lambda c: c["config"].update(statsAddr="[::]:15020"),
+    lambda c: c["gateways"]["office"].update(listeners=[{"name": "x", "routes": []}]),
+    lambda c: c["mcp"].update(gateways="other"),
+    lambda c: c["mcp"]["policies"]["mcpGuardrails"]["processors"][0].update(host="10.0.0.5:9070"),
+    lambda c: c["mcp"]["policies"]["mcpGuardrails"]["processors"][0].update(host="gate.example:9070"),
+    lambda c: c["mcp"]["policies"]["mcpGuardrails"]["processors"][0].update(backend="elsewhere"),
 ])
 def test_check_rejects_unsafe_gateway_configs(breakage):
     from deploy.check_config import check
     cfg = copy.deepcopy(example_config())
     breakage(cfg)
     assert check(cfg, example_policies()), "unsafe config passed the check"
+
+
+@pytest.mark.parametrize("fix", [
+    lambda c: c["config"].update(statsAddr="off", readinessAddr="unix:/run/agw-ready.sock"),
+    lambda c: c["mcp"]["policies"]["mcpGuardrails"]["processors"][0].update(host="[::1]:9071"),
+    lambda c: (c.pop("gateways"), c["mcp"].pop("gateways"), c["mcp"].update(port=3000)),   # the deprecated form
+])
+def test_check_accepts_safe_variants(fix):
+    from deploy.check_config import check
+    cfg = copy.deepcopy(example_config())
+    fix(cfg)
+    assert check(cfg, example_policies()) == []
 
 
 def test_quadlet_template_walls():

@@ -1,9 +1,15 @@
 {
   "config": {
+    "adminAddr": "127.0.0.1:15000",
+    "statsAddr": "127.0.0.1:15020",
+    "readinessAddr": "127.0.0.1:15021",
     "tracing": {"otlpEndpoint": "http://otel-collector:4317", "otlpProtocol": "grpc"}
   },
+  "gateways": {
+    "office": {"port": 3000, "bindAddress": "0.0.0.0"}
+  },
   "mcp": {
-    "port": 3000,
+    "gateways": "office",
     "prefixMode": "always",
     "failureMode": "failClosed",
     "policies": {

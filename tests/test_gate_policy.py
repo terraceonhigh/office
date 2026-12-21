@@ -220,8 +220,8 @@ def test_extmcp_denies_duplicate_keys_and_extra_params(make_gate):
                 b'{"name":"read_messages","arguments":{},"extra":1}'):
         res = _check(ext, gate, raw)
         assert res.WhichOneof("result") == "error"
-        assert res.error.code == ext.pb.AuthorizationError.PERMISSION_DENIED
-        assert json.loads(res.error.mcp_error)["data"]["status"] == "denied"
+        assert res.error.code == ext.pb.AuthorizationError.UNKNOWN       # the code agentgateway keeps data for
+        assert json.loads(res.error.mcp_error)["status"] == "denied"
     assert store.approvals() == []
 
 
@@ -234,15 +234,18 @@ def test_extmcp_verdict_mapping(make_gate):
     assert _check(ext, gate, b'{"name":"read_messages"}', services=("chat", "mail")).WhichOneof("result") == "error"
 
     pend = _check(ext, gate, b'{"name":"send_message","arguments":{"channel":"#lab","text":"hi"}}')
+    # mcp_error is the JSON-RPC error's `data` (agentgateway 1.8.1 translate_error), sent with code UNKNOWN
+    assert pend.error.code == ext.pb.AuthorizationError.UNKNOWN and pend.error.reason == "approval pending"
     err = json.loads(pend.error.mcp_error)
-    assert err["code"] == -32001 and err["data"]["status"] == "pending"
-    assert err["data"]["approval_id"] and err["data"]["request_hash"] and err["data"]["expires_at"]
+    assert err["gate_code"] == -32001 and err["status"] == "pending"
+    assert err["approval_id"] and err["request_hash"] and err["expires_at"]
 
     ok = _check(ext, gate, b'{"name":"create_payment","arguments":{"amount":50}}', services=("pay",))
     assert ok.WhichOneof("result") == "pass"
     capped = _check(ext, gate, b'{"name":"create_payment","arguments":{"amount":1}}', services=("pay",))
-    assert capped.error.code == ext.pb.AuthorizationError.RESOURCE_EXHAUSTED
-    assert json.loads(capped.error.mcp_error)["data"]["status"] == "denied"
+    assert capped.error.code == ext.pb.AuthorizationError.UNKNOWN and capped.error.reason.startswith("cap ")
+    assert json.loads(capped.error.mcp_error) | {"request_hash": None} == {
+        "status": "denied", "gate_code": -32003, "request_hash": None, "cap_exceeded": True}
 
     assert _check(ext, gate, b"", method="tools/list").WhichOneof("result") == "pass"
     assert _check(ext, gate, b"", method="resources/read").WhichOneof("result") == "error"
