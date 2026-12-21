@@ -814,3 +814,24 @@ def test_default_bench_is_the_core_court(court):
     case = gate.petition(p.audit_id, "researcher", "an obsolete notice of mine that should go now")
     gate.rule(case["case_id"], json.loads(case["bench_json"])[0], "leave")
     assert gate.decide(call(tool="delete_message", arguments={"id": 9})).verdict == "allow"
+
+
+def test_sole_principal_who_sponsors_the_seat_still_gets_the_case(court):
+    """A one-principal office: the principal is also the seat's sponsor (the default subject)."""
+    pol = court_policy()
+    pol["sponsor"] = "principal"
+    gate, store, _ = court(bench={"identities": [{"id": "principal", "kind": "human", "tags": ["role:principal"]}]},
+                           policy=pol)
+    d = gate.decide(call())
+    assert trial_judge(store, d.case_id) == "principal"
+    assert [c["case_id"] for c in gate.docket(judge="principal")] == [d.case_id]
+    gate.rule(d.case_id, "principal", "leave")
+    assert gate.decide(call()).verdict == "allow"
+
+
+def test_filter_tools_matches_cel_rules_for_appealable_denies(court):
+    gate, _, _ = court()
+    tools = [{"name": n} for n in ("send_message", "delete_message", "read_messages")]
+    assert [t["name"] for t in gate.filter_tools("researcher", "chat", tools)] == [
+        "send_message", "delete_message", "read_messages"]
+    assert gate.filter_tools("researcher", "host", [{"name": "shell"}]) == []

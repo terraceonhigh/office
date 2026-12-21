@@ -374,9 +374,11 @@ def draw_bench(bench: Bench, policies, *, kind, stage, src, exclude=(), tier=Non
         else:
             chosen = rng.sample(binding, n)
     if chosen is None and stage == "trial" and c["principal_fallback"]:
-        # the default court: a principal acting alone (same exclusions; tiers and justice tags don't apply)
-        sov = [i for i in bench.identities.values() if i.principal and i.human and norm_id(i.id) not in ex
-               and i.lineage not in lineages]
+        # the default court: a principal acting alone. Only the requester and its lineage are excluded: a principal
+        # can decide any case directly anyway, so excluding the sponsor or subject (often the same person in a small
+        # office) would only hide the case from the one person who can rule on it.
+        sov = [i for i in bench.identities.values() if i.principal and i.human
+               and norm_id(i.id) != norm_id(actor) and i.lineage != bench.lineage_of(actor)]
         if sov:
             chosen = [rng.choice(sov)]
     picked = {norm_id(j.id) for j in chosen or []}

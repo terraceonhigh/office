@@ -476,7 +476,7 @@ class Gate:
                 prefix = f"{target}_"
                 if rule is None and name.startswith(prefix):      # multiplexed name [A]
                     rule = policy.tool(target, name[len(prefix):])
-                if rule is not None and rule.mode in ("allow", "gate"):
+                if rule is not None and (rule.mode in ("allow", "gate") or (rule.mode == "deny" and rule.appealable)):
                     out.append(t)
             return out
         except Exception as e:  # noqa: BLE001

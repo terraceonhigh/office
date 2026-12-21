@@ -5,7 +5,7 @@ Status: spec, 21 Dec 2026. Source of scope: `docs/V1-SCOPE.md` (what we build) a
 assumed and not verified; everything else was checked against upstream source or docs on 21 Dec 2026.
 
 The tests in `tests/` encode the invariants in section 7 and the runner and keyproxy rules in sections
-9 and 10. All of them pass (633 on 21 Dec 2026; 11 opt-in live tests skipped by default). A component is done when its pytest command (section 8)
+9 and 10. All of them pass (635 on 21 Dec 2026; 11 opt-in live tests skipped by default). A component is done when its pytest command (section 8)
 passes.
 
 ## 0. What was verified
@@ -347,7 +347,7 @@ fails, the verdict is still deny.
 - `reject` sets `status = 'rejected'`. A later identical call gets a new pending approval.
 
 `filter_tools(actor, target, tools)` keeps only entries whose `name` has a rule with mode `allow`
-or `gate` for `(target, name)`. When the multiplexed name is `<target>_<name>` (verified at integration: agentgateway `mcp/handler.rs` `DELIMITER = "_"`, split on the first `_` in `mcp/mod.rs` `mcp_request_name`; deploy sets `prefixMode: always` and refuses target names containing `_`) the prefix is
+or `gate`, or an appealable `deny` (as `cel_rules` does), for `(target, name)`. When the multiplexed name is `<target>_<name>` (verified at integration: agentgateway `mcp/handler.rs` `DELIMITER = "_"`, split on the first `_` in `mcp/mod.rs` `mcp_request_name`; deploy sets `prefixMode: always` and refuses target names containing `_`) the prefix is
 stripped before matching. With no actor or no policy it returns `[]`.
 
 ### 3.3 Policy file (one per seat), `policies/<seat>.toml`
@@ -522,7 +522,7 @@ belong to the host.
 - The proto is vendored at `gate/_vendor/agentgateway/ext_mcp.proto`. Stubs are generated at build time with `grpcio-tools` (Apache-2.0); they are not committed.
 - Approver surface:
   - `gate/approve_cli.py`: `office-gate list|show|approve|reject` on the gate host.
-  - `notify` = POST JSON to `OFFICE_APPROVAL_WEBHOOK`, with a 5 s timeout. The body is the approval row plus `exposed_name`. Chat adapters consume it.
+  - `notify` = POST JSON to `OFFICE_APPROVAL_WEBHOOK`, with a 5 s timeout. The body is the approval row plus `exposed_name`. Chat adapters consume it. With a bench (3.7) a second body shape is posted too: `{"kind": "case", ...the case row, "notice"}` for every new case (a referred ask, after its approval body; a petition; an appeal). Consumers must tell them apart by `kind`.
   - Approving from chat means the adapter calls the approver CLI or a localhost HTTP endpoint with an approver token. No seat network can reach that endpoint.
 
 ### 3.7 Warrants and courts (`gate/bench.py`, `gate/court.py`; stdlib)
@@ -1026,5 +1026,9 @@ authenticate the seat.
 - courts: the `office` stub runs in the gate process, so with the gate down agentgateway 1.8.1 fails `initialize`
   ("failed to send message", `office` exit 4) instead of answering `guardrail check failed` (exit 2). Both are
   refusals; checked live. A stdio stub is not used: it made every agentgateway session a plain UUID (checked live).
+- courts (opt-in tiers): an SLA escalation opens the next-tier case without a webhook notice, and deadlines are applied
+  lazily, when a call or a court command next touches the docket (no timer).
+- courts: the quadlet change (`OFFICE_TARGET_LISTEN` on 127.0.0.1:9071, the `office` target in the example gateway
+  config) is checked by the live smoke on loopback but has not been booted in the pod [A].
 - courts: a Pass is final once returned; a revocation that lands between the gate's Pass and the upstream run does
   not stop that one call (the same as approvals).
