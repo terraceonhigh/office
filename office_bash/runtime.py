@@ -34,7 +34,9 @@ DESCRIPTION = (
     "group is killed after timeout_s seconds (default 120). For a job that should keep running, start it detached and "
     "log to a file: nohup CMD > LOG 2>&1 &  then read LOG later. `office` on PATH reaches the gateway: office tools; "
     "office call TOOL --args JSON [--wait S]. This seat caps any one call (often 900 s); a call asking for more is refused, "
-    "so detach long work. `--wait S` waits inside the command, so give the call a timeout_s above S + 30."
+    "so detach long work. `--wait S` waits inside the command, so give the call a timeout_s above S + 30. "
+    "Your context is yours to manage: office context list (turns, safe cut points, fill); office context cut --at ID "
+    "--note TEXT | compact | reset (from handover.md) take effect when your turn ends."
 )
 
 TOOL_SPEC: dict[str, Any] = {

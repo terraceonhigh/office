@@ -31,10 +31,44 @@ the upstream LICENSE.
   schema (`schema/config.md` at `a0979709`) and the example configs under `examples/` (Apache-2.0). Key names and
   defaults were read from there; no agentgateway source or example file is copied into this repo.
 
-## T3 Code (MIT): not vendored in v1
+## T3 Code (MIT): logic ported to Python, no files vendored
 
-- DESIGN.md names T3 Code as the source for engine-switching logic. V1-SCOPE defers automatic switching, so nothing
-  from T3 Code is in v1. If it is ported later, add its LICENSE under a `_vendor/t3code/` directory and an entry here.
+- Upstream: T3 Code, commit `9528e0d2342a04286a254194fe3db202ea9ba93f` (20 Dec 2026). No TypeScript or Effect code is
+  copied. Small pure functions were re-written in Python in `runner/context.py`, and its module docstring names
+  each one. From `apps/server/src/orchestration-v2/Adapters/claudePreparedCompaction.ts`:
+  - the transcript reader's give-up rule;
+  - `activeChain`, `isChainEntry`, `isCompletedEntry`, `blockIds` and `messageIdOf`;
+  - `compactedAfter`;
+  - `claudeCompactionCutPoint`, generalised to list every safe point.
+
+  From `ClaudeAdapter.ts`: the 33,000-token auto-compact reserve. From `BackgroundCompaction.ts`: the 0.65 start
+  ratio. The fork-at-a-cut and resume-at approach follows `rollbackThread`, `resumeSessionAt` and
+  `claudeHistoryWorker.ts`'s `forkSession(upToMessageId)`, done here with the CLI's own flags.
+- Licence text, as in upstream `LICENSE`:
+
+```
+MIT License
+
+Copyright (c) 2026 T3 Tools Inc.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
 
 ## Runtime dependencies (not vendored)
 

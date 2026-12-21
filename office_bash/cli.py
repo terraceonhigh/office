@@ -2,6 +2,14 @@
 
     office tools [--json]
     office call TOOL --args JSON [--wait SECONDS] [--poll SECONDS]
+    office context list [--json] [--limit N]
+    office context cut --at MESSAGE_ID [--note TEXT]
+    office context reset [--note TEXT]
+    office context compact [--note TEXT]
+
+`office context` is local (no gateway): it reads the current harness session and records a request in the seat
+folder, which the runner applies after the current harness turn ends (runner/context.py). Exit 0 recorded or
+listed, 1 not available or refused (nothing recorded), 64 usage.
 
 Environment:
     OFFICE_GATEWAY_URL     the gateway's MCP endpoint (default http://office-gateway:3000/mcp, SPEC section 5)
@@ -288,7 +296,23 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("--args", default="{}", help="the tool arguments as a JSON object")
     c.add_argument("--wait", type=_seconds, default=0.0, help="seconds to wait for a pending approval (default 0)")
     c.add_argument("--poll", type=_seconds, default=5.0, help="seconds between re-submissions (default 5)")
+    x = sub.add_parser("context", help="see and manage this session's context (local; applied after your turn)")
+    xs = x.add_subparsers(dest="ctx", required=True)
+    xl = xs.add_parser("list", help="this session's turns, safe cut points and context fill")
+    xl.add_argument("--json", action="store_true")
+    xl.add_argument("--limit", type=int, default=60, help="newest N turns (default 60, 0 for all)")
+    xc = xs.add_parser("cut", help="after this turn, continue from a fork of the session cut at a safe message")
+    xc.add_argument("--at", required=True, help="message id from `office context list` (a safe one, marked *)")
+    for name, hlp in (("reset", "after this turn, restart fresh from handover.md"),
+                      ("compact", "after this turn, continue from a compacted copy of the session")):
+        xs.add_parser(name, help=hlp)
+    for p in (xc, xs.choices["reset"], xs.choices["compact"]):
+        p.add_argument("--note", default="", help="a note to yourself, shown after the change (context, not a task)")
+        p.add_argument("--seat-root", default=None, help=argparse.SUPPRESS)
+    xl.add_argument("--seat-root", default=None, help=argparse.SUPPRESS)
     a = ap.parse_args(argv)
+    if a.cmd == "context":
+        return _context(a)
 
     arguments: dict = {}
     if a.cmd == "call":
@@ -316,6 +340,75 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:  # noqa: BLE001 - a crash must read as exit 4 (bad response), never 1 (tool error)
         _err(f"office: {type(exc).__name__}: {exc}")
         return EXIT_TRANSPORT
+
+
+def _context(a) -> int:
+    from runner import context as X
+    seat = a.seat_root or os.environ.get("OFFICE_SEAT_ROOT") or "/seat"
+    if a.ctx in ("cut", "reset", "compact"):
+        if a.ctx == "cut" and X.is_uuid(a.at):
+            ok, why = _check_cut(X, seat, a.at)
+            if not ok:
+                _err(f"office: not recorded: {why}")
+                return EXIT_TOOL_ERROR
+        try:
+            X.write_request(seat, a.ctx, a.at if a.ctx == "cut" else None, a.note)
+        except (X.RequestError, OSError) as exc:
+            _err(f"office: not recorded: {exc}")
+            return EXIT_TOOL_ERROR
+        print(f"recorded: context {a.ctx}. It is applied when this turn ends, so end your turn now (a final short "
+              f"message); the job then continues{' on the cut session' if a.ctx == 'cut' else ''}. A later request "
+              f"replaces this one.")
+        return EXIT_OK
+    try:
+        info, entries = _session_entries(X, seat)
+        rows, fill = X.turns(entries), X.context_fill(entries)
+    except X.Unavailable as exc:
+        print(f"not available: {exc}. Use `office context reset` (restart from handover.md) instead.")
+        return EXIT_TOOL_ERROR
+    shown = rows[-a.limit:] if a.limit > 0 else rows
+    if a.json:
+        print(json.dumps({"session_id": info.get("session_id"), "harness": "claude", "fill": fill,
+                          "turns": [t.__dict__ for t in shown], "omitted": len(rows) - len(shown)}, indent=1))
+        return EXIT_OK
+    used = fill["used_tokens"]
+    print(f"session {info.get('session_id')} (claude): ~{used if used is not None else '?'} tokens in context of a "
+          f"{fill['window_tokens']} window; claude compacts itself near {fill['compaction_point']}"
+          + (" -- consider `office context cut` or `compact` now" if used and used >= fill["advise_at"] else ""))
+    print("* = safe cut point (no tool call open there). `office context cut --at ID --note TEXT` keeps up to ID.")
+    if len(rows) > len(shown):
+        print(f"... {len(rows) - len(shown)} older turns not shown (--limit 0 for all)")
+    for t in shown:
+        print(f"{t.id} {'*' if t.safe else ' '} {t.role:<9} ~{t.approx_tokens:>7} tok  {t.preview}")
+    return EXIT_OK
+
+
+def _session_entries(X, seat: str):
+    info = X.read_session(seat)
+    harness = info.get("harness")
+    if harness != "claude":
+        raise X.Unavailable(f"turn listing and cut are claude-only; this seat runs {str(harness)[:20]!r}")
+    sid = info.get("session_id")
+    if not X.is_uuid(sid):
+        raise X.Unavailable("the runner has not recorded a session id yet")
+    cfg = info.get("config_dir") if isinstance(info.get("config_dir"), str) else None
+    cfg = cfg or os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(os.environ.get("HOME", "/nonexistent"), ".claude")
+    path = X.find_transcript(cfg, sid)
+    if path is None:
+        raise X.Unavailable(f"no transcript found for session {sid}")
+    return info, X.read_transcript(path, live=True)
+
+
+def _check_cut(X, seat: str, at: str) -> tuple[bool, str]:
+    """Early feedback only; the runner checks again against its own session."""
+    try:
+        _, entries = _session_entries(X, seat)
+        safe = X.safe_cut_points(entries)
+    except X.Unavailable as exc:
+        return False, f"cannot check the cut point ({exc}); use `office context reset` instead"
+    if at not in safe:
+        return False, f"{at} is not a safe cut point (unknown id, or a tool call is open there); see `office context list`"
+    return True, ""
 
 
 def _list_tools(gw: "Gateway", as_json: bool) -> int:

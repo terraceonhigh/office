@@ -20,6 +20,8 @@ moves forward, so it returns to the primary only between jobs, after its cooldow
 The runner only sets OFFICE_ENGINE, OFFICE_MODEL, OFFICE_EFFORT, OFFICE_EVENTS and OFFICE_AUTH on the inherited
 environment: the same seat JWT/env goes to every engine and nothing is added. OFFICE_AUTH=sub:<name> only selects
 which of the seat's own login folders the vendor harness reads (office-launch); it grants nothing.
+Context requests: after an ok harness turn the runner applies a pending `office context cut|reset|compact` request
+from the seat folder (runner/context.py) and continues the job, at most --ctx-max-ops times per job.
 Exit codes: 0 ok, 1 task, 2 config (also: bad engine config or state file), 3 exhausted, 4 busy, 64 usage.
 """
 from __future__ import annotations
@@ -41,6 +43,7 @@ from pathlib import Path
 from typing import Callable
 
 from runner import classify as C
+from runner import context as X
 from runner.config import ConfigError, Engine, SeatEngines, load
 from runner.state import State, StateError
 
@@ -51,12 +54,23 @@ STATE_NAME = "runner-state.json"
 LOCK_NAME = ".runner.lock"
 COMMANDS_LOG = Path("scratch") / "office-bash" / "commands.jsonl"
 EXIT_OK, EXIT_TASK, EXIT_CONFIG, EXIT_EXHAUSTED, EXIT_BUSY, EXIT_USAGE = 0, 1, 2, 3, 4, 64
-SET_KEYS = ("OFFICE_ENGINE", "OFFICE_MODEL", "OFFICE_EFFORT", "OFFICE_EVENTS", "OFFICE_AUTH")
+SET_KEYS = ("OFFICE_ENGINE", "OFFICE_MODEL", "OFFICE_EFFORT", "OFFICE_EVENTS", "OFFICE_AUTH",
+            "OFFICE_RESUME", "OFFICE_RESUME_AT", "OFFICE_FORK")
 MAX_LINE = 4 << 20
 
 CONTEXT_HEAD = ("Context, not a new instruction. This job was started earlier and stopped ({why}); it is being "
                 "restarted on engine {engine}. Below are the seat's handover.md and the last office.bash commands, "
                 "for orientation only. Check what was already done before repeating any side effect.")
+CTX_CUT = ("Context, not a new instruction. At your request (office context cut) this conversation was cut back to "
+           "message {at}; what came after it is no longer in your context, but its side effects (files, calls) still "
+           "happened, so check the seat before repeating any. Your note, written before the cut:\n--- note ---\n"
+           "{note}\n--- end of note ---\nContinue the task.")
+CTX_COMPACT = ("Context, not a new instruction. At your request (office context compact) this conversation was "
+               "compacted into a summary. Your note, written before the compaction:\n--- note ---\n{note}\n"
+               "--- end of note ---\nContinue the task.")
+CTX_REFUSED = ("Context, not a new instruction. Your office context request was not applied: {why}. Nothing was "
+               "removed. `office context list` shows the safe cut points. Continue the task.")
+COMPACT_PROMPT = "/compact Keep what is needed to finish the task in progress. The agent's own note: {note}"
 
 
 @dataclass
@@ -101,7 +115,7 @@ class Runner:
                  liveness_s: float = 1200, retry_max: int = 3, backoff_s: float = 5, backoff_max_s: float = 300,
                  quota_used_pct: float = 90, quota_cooldown_s: float = 3600, max_cooldown_s: float = 8 * 86400,
                  auth_cooldown_s: float = 3600, kill_grace_s: float = 5,
-                 context_lines: int = 50, context_max_chars: int = 20000,
+                 context_lines: int = 50, context_max_chars: int = 20000, ctx_max_ops: int = 5,
                  clock: Callable[[], float] = time.time, sleep: Callable[[float], None] = time.sleep,
                  announce: Callable[[str], None] | None = None, seat: str | None = None):
         self.engines, self.seat_dir = engines, Path(seat_dir)
@@ -113,16 +127,19 @@ class Runner:
         self.max_cooldown_s, self.auth_cooldown_s = float(max_cooldown_s), float(auth_cooldown_s)
         self.kill_grace_s = float(kill_grace_s)
         self.context_lines, self.context_max_chars = int(context_lines), int(context_max_chars)
+        self.ctx_max_ops = int(ctx_max_ops)
+        self.last_session: str | None = None         # claude session id seen in the last attempt's events
         self.clock, self.sleep = clock, sleep
         self._announce = announce
         self.seat = seat or self.env.get("OFFICE_SEAT") or "seat"
 
     # --- small pieces ---------------------------------------------------------------------------------------
 
-    def engine_env(self, e: Engine) -> dict:
+    def engine_env(self, e: Engine, extra: dict | None = None) -> dict:
         env = dict(self.env)
         for k in SET_KEYS:
             env.pop(k, None)
+        env.update({k: v for k, v in (extra or {}).items() if k in SET_KEYS})
         env.update(OFFICE_ENGINE=e.harness, OFFICE_MODEL=e.model, OFFICE_EVENTS="json")
         if e.effort:
             env["OFFICE_EFFORT"] = e.effort
@@ -137,7 +154,7 @@ class Runner:
         except Exception:                                  # best effort, never blocks or fails a job
             pass
 
-    def context_prompt(self, prompt: str, engine: Engine, why: str) -> str:
+    def context_prompt(self, prompt: str, engine: Engine, why: str, note: str = "") -> str:
         try:
             handover = (self.seat_dir / "handover.md").read_text(encoding="utf-8", errors="replace")
         except OSError:
@@ -147,7 +164,8 @@ class Runner:
         half = self.context_max_chars // 2
         handover = handover if len(handover) <= half else "[...]\n" + handover[-half:]
         cmds = cmds if len(cmds) <= half else "[...]\n" + cmds[-half:]
-        return (CONTEXT_HEAD.format(why=why, engine=engine.key) +
+        note = (f"\n\n--- your note, written before the restart ---\n{note}\n--- end of note ---" if note else "")
+        return (CONTEXT_HEAD.format(why=why, engine=engine.key) + note +
                 f"\n\n--- handover.md ---\n{handover.rstrip()}\n--- last office.bash commands (commands.jsonl) ---\n"
                 f"{cmds}\n--- end of context ---\n\nThe task, unchanged:\n{prompt}")
 
@@ -170,12 +188,15 @@ class Runner:
             except subprocess.TimeoutExpired:
                 continue
 
-    def attempt(self, e: Engine, prompt: str) -> tuple[C.Signal, list[C.Signal]]:
-        """Run once. Returns (final signal, soft quota signals)."""
+    def attempt(self, e: Engine, prompt: str, extra_env: dict | None = None) -> tuple[C.Signal, list[C.Signal]]:
+        """Run once. Returns (final signal, soft quota signals). Sets self.last_session (claude only)."""
         signals: list[C.Signal] = []
+        self.last_session = None
+        self._session_info(e, None)
         with tempfile.TemporaryFile() as err:
             try:
-                p = subprocess.Popen([*self.launcher, "run", prompt], env=self.engine_env(e), cwd=self.seat_dir,
+                p = subprocess.Popen([*self.launcher, "run", prompt], env=self.engine_env(e, extra_env),
+                                     cwd=self.seat_dir,
                                      stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=err,
                                      start_new_session=True)
             except (OSError, ValueError) as x:                     # ValueError: e.g. a NUL in argv
@@ -216,6 +237,10 @@ class Runner:
                         ev = json.loads(raw)
                     except ValueError:
                         continue
+                    if (e.harness == "claude" and isinstance(ev, dict) and ev.get("type") == "system"
+                            and ev.get("subtype") == "init" and X.is_uuid(ev.get("session_id"))):
+                        self.last_session = ev["session_id"]
+                        self._session_info(e, self.last_session)
                     s = C.classify_event(e.harness, ev, self.quota_used_pct)
                     if s:
                         signals.append(s)
@@ -282,12 +307,18 @@ class Runner:
             res.detail = f"every engine is cooling down (first free at {soonest:.0f})"
             self.announce(f"no engine available: {res.detail}")
             return res
+        X.clear_request(self.seat_dir)                  # a request left over from an earlier job is stale
         why = None
+        ctx_ops = 0
         for i, e in enumerate(usable):
             retries = hung_retried = 0
+            launch: tuple[str, dict] | None = None      # set by a context request: (prompt, resume env)
             while True:
-                p = prompt if why is None else self.context_prompt(prompt, e, why)
-                sig, soft = self.attempt(e, p)
+                if launch is not None:
+                    p, extra = launch
+                else:
+                    p, extra = (prompt if why is None else self.context_prompt(prompt, e, why)), {}
+                sig, soft = self.attempt(e, p, extra)
                 res.attempts.append(Attempt(e.key, sig.cls, sig.detail))
                 for s in soft:
                     self._cool(st, e, s.reset_at, self.quota_cooldown_s)
@@ -296,8 +327,21 @@ class Runner:
                 st.save()
                 why = f"{e.key}: {sig.cls}"
                 if sig.cls == C.OK:
+                    req, bad = X.take_request(self.seat_dir)
+                    if (req or bad) and ctx_ops >= self.ctx_max_ops:
+                        self.announce(f"context request ignored: {self.ctx_max_ops} already applied in this job")
+                    elif req or bad:
+                        ctx_ops += 1
+                        launch = self._apply_context(e, prompt, req, bad, res)
+                        retries = hung_retried = 0
+                        continue
                     res.status, res.exit_code, res.engine, res.detail = "ok", EXIT_OK, e.key, sig.detail
                     return res
+                if sig.cls in (C.TASK, C.CONFIG) and launch is not None and "OFFICE_RESUME" in launch[1]:
+                    # The resumed launch itself failed (e.g. the CLI refused the cut): fall back, once, to a reset.
+                    self.announce(f"context resume failed ({sig.cls}: {sig.detail}); reset from handover.md instead")
+                    launch = self._reset(e, prompt, f"context resume failed ({sig.cls}), reset instead", "")
+                    continue
                 if sig.cls in (C.TASK, C.CONFIG):
                     res.status, res.engine, res.detail = sig.cls, e.key, sig.detail
                     res.exit_code = EXIT_TASK if sig.cls == C.TASK else EXIT_CONFIG
@@ -307,7 +351,7 @@ class Runner:
                 if sig.cls == C.RETRY and retries < self.retry_max:
                     self.sleep(min(self.backoff_max_s, self.backoff_s * (2 ** retries)))
                     retries += 1
-                    continue
+                    continue                                   # the same launch again (a resume stays a resume)
                 if sig.cls == C.CRASH:
                     break                                      # next engine now; no retry, no cooldown
                 if sig.cls == C.HUNG and not hung_retried:
@@ -320,12 +364,78 @@ class Runner:
                     self.announce(f"sponsor: engine {e.key} cannot log in ({sig.detail}); please re-authenticate")
                 st.save()
                 break
+            X.clear_request(self.seat_dir)              # a request about this engine's session dies with it
             nxt = usable[i + 1].key if i + 1 < len(usable) else None
             if nxt:
                 self.announce(f"engine {e.key} failed ({sig.cls}); switching to {nxt}")
         res.detail = "every engine failed: " + "; ".join(f"{a.engine} {a.cls}" for a in res.attempts)
         self.announce(res.detail)
         return res
+
+    # --- context requests (the model holds the scissors) ----------------------------------------------------
+
+    def _session_info(self, e: Engine, session_id: str | None) -> None:
+        """For `office context list` only; the runner never reads this file back."""
+        info = {"harness": e.harness, "engine": e.key, "session_id": session_id}
+        if e.harness == "claude":
+            info["config_dir"] = str(X.claude_config_dir(self.env, self.seat_dir, e.auth))
+        X.write_session(self.seat_dir, info)
+
+    def _transcript(self, e: Engine, sid: str) -> list[dict]:
+        path = X.find_transcript(X.claude_config_dir(self.env, self.seat_dir, e.auth), sid)
+        if path is None:
+            raise X.Unavailable(f"no transcript for session {sid}")
+        return X.read_transcript(path, live=False)
+
+    def _reset(self, e: Engine, prompt: str, why: str, note: str) -> tuple[str, dict]:
+        return self.context_prompt(prompt, e, why, note), {}
+
+    def _apply_context(self, e: Engine, prompt: str, req: dict | None, bad: str | None,
+                       res: JobResult) -> tuple[str, dict]:
+        """The next launch for a consumed request. Claude: a fork cut at a checked safe point, a compacted fork, or
+        the same session with a refusal. Anything unrecognised, and every other harness: fresh from handover.md."""
+        sid = self.last_session if e.harness == "claude" else None
+        note = (req or {}).get("note", "")
+        if bad is not None:
+            self.announce(f"context request refused: {bad}")
+            if sid:
+                return CTX_REFUSED.format(why=bad), {"OFFICE_RESUME": sid}
+            return self._reset(e, prompt, f"the seat's context request was refused ({bad})", "")
+        action = req["action"]
+        if action == "reset" or sid is None:
+            label = "reset" if action == "reset" else f"{action} (not available on {e.harness}; reset instead)"
+            self.announce(f"context {label}")
+            return self._reset(e, prompt, f"context {label}, requested by the seat", note)
+        try:
+            entries = self._transcript(e, sid)
+            safe = X.safe_cut_points(entries)
+        except X.Unavailable as x:
+            self.announce(f"context {action}: transcript not usable ({x}); reset instead")
+            return self._reset(e, prompt, f"context {action} requested; transcript not usable, reset instead", note)
+        if action == "cut":
+            if req["at"] not in safe:
+                why = (f"{req['at']} is not a safe cut point of this session (unknown id, or a tool call is still "
+                       f"open there)")
+                self.announce(f"context cut refused: {why}")
+                return CTX_REFUSED.format(why=why), {"OFFICE_RESUME": sid}
+            self.announce(f"context cut at {req['at']}")
+            return (CTX_CUT.format(at=req["at"], note=note or "(none)"),
+                    {"OFFICE_RESUME": sid, "OFFICE_FORK": "1", "OFFICE_RESUME_AT": req["at"]})
+        # compact: blocking /compact on a fork taken at the newest safe point, then continue on the fork.
+        if not safe:
+            self.announce("context compact: no safe point to fork at; reset instead")
+            return self._reset(e, prompt, "context compact requested; no safe point, reset instead", note)
+        one_line = " ".join(note.split()) or "(none)"
+        sig, _ = self.attempt(e, COMPACT_PROMPT.format(note=one_line),
+                              {"OFFICE_RESUME": sid, "OFFICE_FORK": "1", "OFFICE_RESUME_AT": safe[-1]})
+        res.attempts.append(Attempt(e.key, sig.cls, f"context compact: {sig.detail}"))
+        forked = self.last_session
+        if sig.cls != C.OK or not forked or forked == sid:
+            self.announce(f"context compact failed ({sig.cls}); reset instead")
+            return self._reset(e, prompt, "context compact requested; it failed, reset instead", note)
+        self.announce(f"context compacted (session {forked})")
+        self.last_session = forked
+        return CTX_COMPACT.format(note=note or "(none)"), {"OFFICE_RESUME": forked}
 
 
 # --- CLI ----------------------------------------------------------------------------------------------------
@@ -363,6 +473,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--quota-cooldown-s", type=float, default=3600)
     ap.add_argument("--auth-cooldown-s", type=float, default=3600)
     ap.add_argument("--context-lines", type=int, default=50)
+    ap.add_argument("--ctx-max-ops", type=int, default=5, help="context requests applied per job, at most")
     ap.add_argument("--announce-tool", default=os.environ.get("OFFICE_ANNOUNCE_TOOL", ""))
     ap.add_argument("--announce-args", default=os.environ.get("OFFICE_ANNOUNCE_ARGS", "{}"))
     ap.add_argument("--announce-text-arg", default="text")
@@ -388,7 +499,7 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_USAGE
     r = Runner(engines, a.seat_dir, liveness_s=a.liveness_s, retry_max=a.retry_max, backoff_s=a.backoff_s,
                quota_used_pct=a.quota_used_pct, quota_cooldown_s=a.quota_cooldown_s,
-               auth_cooldown_s=a.auth_cooldown_s, context_lines=a.context_lines,
+               auth_cooldown_s=a.auth_cooldown_s, context_lines=a.context_lines, ctx_max_ops=a.ctx_max_ops,
                announce=office_announcer(a.announce_tool, base, a.announce_text_arg))
     res = r.run(a.prompt)
     print(json.dumps(res.as_dict()))

@@ -16,6 +16,12 @@ root=${OFFICE_SEAT_ROOT:-}
 effort=${OFFICE_EFFORT:-}
 events=${OFFICE_EVENTS:-}
 auth=${OFFICE_AUTH:-}
+# Context management (runner only; runner/run.py drops these from the inherited env and sets them itself):
+# OFFICE_RESUME=<session uuid> resumes that claude session, OFFICE_FORK=1 forks it to a new session id, and
+# OFFICE_RESUME_AT=<message uuid> keeps the history only up to that message (claude's --resume-session-at).
+resume=${OFFICE_RESUME:-}
+resume_at=${OFFICE_RESUME_AT:-}
+fork=${OFFICE_FORK:-}
 # Per-seat accounts (latent): auth=sub:<name> runs the vendor harness with the login kept in
 # $root/home/<name> (CLAUDE_CONFIG_DIR / CODEX_HOME), so each seat can be its own Team member.
 # Absent or key:/none: the harness default login folder, as before. One sub per vendor per seat is
@@ -40,6 +46,21 @@ case $model in -*) die "OFFICE_MODEL must not start with '-'" ;; esac
 case $events in ''|json) ;; *) die "OFFICE_EVENTS must be empty or 'json'" ;; esac
 if [ -n "$effort" ]; then
     case $effort in *[!a-z]*) die "OFFICE_EFFORT must be lowercase letters only" ;; esac
+fi
+is_uuid() {
+    [ ${#1} -eq 36 ] || return 1
+    case $1 in *[!0-9a-f-]*) return 1 ;; esac
+    case $1 in ????????-????-????-????-????????????) return 0 ;; esac
+    return 1
+}
+[ -z "$resume" ] || is_uuid "$resume" || die "OFFICE_RESUME must be a lowercase session UUID"
+[ -z "$resume_at" ] || is_uuid "$resume_at" || die "OFFICE_RESUME_AT must be a lowercase message UUID"
+case $fork in ''|1) ;; *) die "OFFICE_FORK must be empty or 1" ;; esac
+if [ -z "$resume" ] && { [ -n "$resume_at" ] || [ -n "$fork" ]; }; then
+    die "OFFICE_RESUME_AT and OFFICE_FORK need OFFICE_RESUME"
+fi
+if [ -n "$resume" ] && [ "$engine" != claude ]; then
+    die "OFFICE_RESUME is only supported for claude (other harnesses restart from handover.md)"
 fi
 
 # The claude and opencode configs are static files that name /seat; refuse a different root
@@ -80,6 +101,10 @@ claude)
     [ -z "$events" ] || set -- "$@" --output-format stream-json --verbose
     set -- "$@" --model "$model" --tools "" --strict-mcp-config --mcp-config "$cfg" \
         --allowedTools mcp__office__bash --permission-mode dontAsk
+    # --resume-session-at is a hidden flag of claude 2.1.353 (checked with a real fork run; README).
+    [ -z "$resume" ] || set -- "$@" --resume "$resume"
+    [ -z "$fork" ] || set -- "$@" --fork-session
+    [ -z "$resume_at" ] || set -- "$@" --resume-session-at "$resume_at"
     ;;
 codex)
     args_json=$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1:], separators=(",", ":")))' \

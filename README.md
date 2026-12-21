@@ -199,11 +199,12 @@ schema generations. Until someone checks that the config loads and that a built-
   - a seat lease;
   - LOG_ONLY policy shadowing;
   - a meter;
-  - capability records, native session resume and tier defaults;
+  - capability records and tier defaults (native resume exists only for claude's context requests, below);
   - a cross-host job lease (the runner's lock is a flock in one seat folder).
 
   Failover is the runner walking one ordered engine array (see "Engines and failover"). The next engine never
-  resumes a native session: it starts fresh with `handover.md` and the last office.bash commands as context.
+  resumes a native session: it starts fresh with `handover.md` and the last office.bash commands as context. The
+  one native resume is a claude seat's own context request on the same engine (see "Context self-management").
 - No `infra.provision` and no subset rule. Provisioning is an approved `host.shell`-style call.
 - No device posture, multi-node HA or egress key injection. HA is `Restart=always` plus host backups.
 - It does not hold a gateway connection open while a human decides. The client polls with the identical call.
@@ -219,6 +220,59 @@ schema generations. Until someone checks that the config loads and that a built-
   - that no client or gateway adds `_meta` keys other than `progressToken` (the gate denies any other);
   - the opencode flags;
   - the egress hosts that subscription logins need.
+
+## Context self-management
+
+The model holds the scissors. A seat can see its own context and ask for it to be cut, compacted or reset. The
+runner does the work after the current harness turn ends, then continues the same job. The commands are local and
+never reach the gateway:
+
+```sh
+office context list [--json] [--limit N]          # turns: message id, * if safe to cut at, role, ~tokens, preview
+office context cut --at <message id> --note "..."  # keep the session up to that message; the note comes after
+office context compact [--note "..."]              # continue from a compacted copy
+office context reset [--note "..."]                # restart fresh from handover.md (any harness)
+```
+
+- **Requests only.** `cut`, `compact` and `reset` write `scratch/office-context/request.json` in the seat folder.
+  A later request replaces an earlier one. The model should end its turn right after making one. When an ok turn
+  ends, the runner consumes the file (it removes it first and applies nothing it could not remove), checks it again,
+  and starts the next launch. It applies at most `--ctx-max-ops` (default 5) per job. Any request left over at job
+  start, or when the runner fails over to another engine, is dropped.
+- **Cut (claude).** The runner relaunches the unmodified CLI as `claude -p --resume <session> --fork-session
+  --resume-session-at <message id>`. The original session stays as it was. The note is passed as "context, not a
+  new instruction". The session id comes from the harness's own `system/init` event, never from a seat file. The
+  cut point must be one of the session's safe points: every tool call up to it has its result, it is a tool result
+  or an assistant reply that called no tool, it is not one of several parallel calls' results, and no compaction
+  follows it. This is T3 Code's `claudeCompactionCutPoint` rule, generalised to every safe point. An unsafe or
+  unknown id is refused. The runner then resumes the same session unchanged, with a line that says why.
+- **Compact (claude).** A blocking compact on a fork: `--resume <session> --fork-session --resume-session-at
+  <newest safe point>` with the prompt `/compact <instructions and note>`. The job then continues with `--resume`
+  on the fork's new session id. T3 Code compacts in the background while the turn runs and splices the turn's tail
+  onto the copy afterwards. That buys nothing here, because the harness is idle when the runner acts, so there is
+  no tail to splice. If the compact fails, the runner resets instead. Likewise, if a resumed launch (cut, compact or refusal) ends
+  as task or config, for example because the CLI rejects the cut, the runner falls back to a reset once.
+- **Reset (any harness), and the fallback.** A fresh start with the usual restart prompt (`handover.md` plus the
+  last office.bash commands) and the note. For codex and opencode in v1, `cut` and `compact` also become a reset.
+  The later native path for codex is app-server `thread/revert` plus history injection [A].
+- **Unrecognised means give up.** Claude's transcript (`<CLAUDE_CONFIG_DIR>/projects/*/<session>.jsonl`) is
+  undocumented. It is read defensively: no symlinks, no FIFOs, size caps, and any line that is not a JSON object
+  makes the transcript unusable. Unknown entry types are skipped. When the transcript is unusable, `list` says "not
+  available, use reset" and the runner resets.
+- **Fill.** `list` reports the newest reply's input, cache and output tokens against `OFFICE_CONTEXT_WINDOW`
+  (default 200000 [A]; set it for 1M-context models). It says where claude compacts by itself (window minus 33,000
+  tokens [A], from T3) and suggests a cut or compact past 0.65 of that point (T3's background start).
+- **Trust.** The request file, `session.json` and the transcript are all seat-writable, so the runner treats them as
+  untrusted. It strips NUL and control characters from the note, caps the note at 4,000 characters, accepts only
+  lowercase UUID ids, refuses duplicate keys and NaN, and passes ids to `office-launch` only through
+  UUID-validated `OFFICE_RESUME*` variables. The runner sets these itself and drops any inherited copies. A seat
+  that forges its own transcript can only change its own conversation, which it could do anyway.
+- **Verified** (claude 2.1.353, one real haiku run plus one fork): `--resume <s> --fork-session --resume-session-at
+  <assistant uuid>` with `-p` gives a new session id. The fork keeps the entries up to the cut with their uuids,
+  drops what came after (a trailing attachment), and the model still sees the kept turn. `--resume-session-at` is
+  hidden from `--help` but present in the binary, which also mentions a guard flag, `--resume-drops-turn`, that
+  Office does not use. **[A], not yet run:** `/compact` under `-p --tools "" --strict-mcp-config`, and the
+  `system/init` event carrying `session_id` under the full Office launch flags (seen with lighter flags).
 
 ## No hangs
 A stuck command can never stall a seat indefinitely. There are three layers:
