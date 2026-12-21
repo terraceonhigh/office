@@ -1050,3 +1050,40 @@ def test_harness_user_parsing_and_refusals(tmp_path, monkeypatch):
         os.chown(st, 1000, 1000)
         assert "writable by the harness user" in check_state_dir_owned(st, (1000, 1000))
         assert _runner_main([*base, "--state-dir", str(st), "do the task now"]) == EXIT_CONFIG
+
+
+def test_restart_prompt_never_follows_seat_symlinks_or_blocks_on_fifos(rig, tmp_path):
+    # The runner may be root (--harness-user): a seat-planted link must not make it read what the seat can't, and a
+    # FIFO must not hang it (a blocking open waits for a writer forever).
+    secret = tmp_path / "runner-only.txt"
+    secret.write_text("RUNNER-ONLY-SECRET")
+    (rig.seat / "handover.md").symlink_to(secret)
+    log = rig.seat / "scratch" / "office-bash"
+    log.mkdir(parents=True)
+    (log / "commands.jsonl").symlink_to(secret)
+    eng = engines("codex/m2").engines[0]
+    p = rig.runner(engines(*TWO)).context_prompt("the task", eng, "x")
+    assert "RUNNER-ONLY-SECRET" not in p and "(no handover.md)" in p
+    # a linked directory on the way is refused too
+    (log / "commands.jsonl").unlink()
+    _shutil.rmtree(rig.seat / "scratch")
+    other = tmp_path / "elsewhere" / "office-bash"
+    other.mkdir(parents=True)
+    (other / "commands.jsonl").write_text('{"command": "RUNNER-ONLY-SECRET"}\n')
+    (rig.seat / "scratch").symlink_to(other.parent)
+    assert "RUNNER-ONLY-SECRET" not in rig.runner(engines(*TWO)).context_prompt("the task", eng, "x")
+    (rig.seat / "handover.md").unlink()
+    os.mkfifo(rig.seat / "handover.md")
+    done = []
+    t = threading.Thread(target=lambda: done.append(rig.runner(engines(*TWO)).context_prompt("the task", eng, "x")),
+                         daemon=True)
+    t.start()
+    t.join(10)
+    assert done and "(no handover.md)" in done[0]
+
+
+def test_restart_prompt_keeps_the_tail_of_a_long_handover(rig):
+    (rig.seat / "handover.md").write_text("OLD " * 200_000 + "NEWEST-LINE")
+    eng = engines("codex/m2").engines[0]
+    p = rig.runner(engines(*TWO)).context_prompt("the task", eng, "x")
+    assert "NEWEST-LINE" in p and len(p) < 100_000

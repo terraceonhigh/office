@@ -117,6 +117,8 @@ def _check(config, policies, problems: list[str]) -> None:
                 problems.append(f"gateways.{name}: only an integer port and a bindAddress are allowed")
         if mcp.get("gateways") not in gws:
             problems.append("mcp.gateways: must name one of the top-level gateways")
+        if "port" in mcp:
+            problems.append("mcp.port: not with gateways (it opens its own bind on every interface)")
     elif not isinstance(mcp.get("port"), int):
         problems.append("mcp: needs gateways (with a bindAddress) or the deprecated port")
     pols = _get(mcp, "policies")

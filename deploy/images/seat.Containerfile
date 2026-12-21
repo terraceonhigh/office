@@ -46,7 +46,7 @@ COPY runner /opt/office/runner
 COPY launchers /opt/office/launchers
 RUN install -m 0755 /opt/office/office_bash/office /usr/local/bin/office \
  && ln -s /opt/office/launchers/office-launch /usr/local/bin/office-launch \
- && printf '#!/bin/sh\nexec python3 -m runner "$@"\n' > /usr/local/bin/office-runner \
+ && printf '#!/bin/sh\ncd / || exit 70\nexec python3 -P -m runner "$@"\n' > /usr/local/bin/office-runner \
  && chmod 0755 /usr/local/bin/office-runner /opt/office/launchers/office-launch /opt/office/launchers/office-seat-login \
  && find /opt/office -name __pycache__ -prune -exec rm -rf {} + \
  && useradd --uid 1000 --user-group --home-dir /seat/home --no-create-home --shell /bin/bash seat \
@@ -54,7 +54,10 @@ RUN install -m 0755 /opt/office/office_bash/office /usr/local/bin/office \
  && chmod 0700 /run/office-runner
 
 # Debian's /etc/profile resets PATH for `bash -l` (office.bash), so everything the seat calls is in /usr/local/bin.
+# PYTHONSAFEPATH: `python3 -m X` must never import from the working directory. The runner is root and is started
+# by `podman exec` in WORKDIR /seat, which the seat can write: a planted /seat/runner/ would otherwise run as root.
 ENV PYTHONPATH=/opt/office \
+    PYTHONSAFEPATH=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     OFFICE_SEAT_ROOT=/seat \
     HOME=/seat/home \

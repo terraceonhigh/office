@@ -85,6 +85,9 @@ the seat folder is refused, since the seat can write there.
 | `OPENCODE_DISABLE_CLAUDE_CODE=1`, `OPENCODE_DISABLE_AUTOUPDATE=1` | don't read `CLAUDE.md`/`.claude` skills from the seat [A: effect not observed]; no update checks |
 | unset `OPENCODE_CONFIG_CONTENT`, `OPENCODE_CLI_CONFIG_CONTENT`, `OPENCODE_CONFIG_DIR` | inline or extra config from the caller's environment |
 
+These variables are inherited by the Office MCP server and so by every office.bash command in an opencode seat:
+there, tools that read `$XDG_CONFIG_HOME` see the launcher's empty directory, not `/seat/home/.config`.
+
 `--standalone` runs a private server that ends with the process, instead of connecting to (or starting) opencode's
 shared background service. Without it a detached service could outlive the job [A: not observed either way].
 

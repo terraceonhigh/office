@@ -71,6 +71,7 @@ def test_check_flags_a_forbidden_tool_added_to_rules():
     lambda c: c["config"].update(statsAddr="[::]:15020"),
     lambda c: c["gateways"]["office"].update(listeners=[{"name": "x", "routes": []}]),
     lambda c: c["mcp"].update(gateways="other"),
+    lambda c: c["mcp"].update(port=3001),
     lambda c: c["mcp"]["policies"]["mcpGuardrails"]["processors"][0].update(host="10.0.0.5:9070"),
     lambda c: c["mcp"]["policies"]["mcpGuardrails"]["processors"][0].update(host="gate.example:9070"),
     lambda c: c["mcp"]["policies"]["mcpGuardrails"]["processors"][0].update(backend="elsewhere"),
@@ -190,6 +191,8 @@ def test_images_bake_in_no_credentials_and_run_unprivileged():
     assert "useradd --uid 1000" in seat and "OFFICE_HARNESS_USER=seat" in seat
     assert "OFFICE_RUNNER_STATE_DIR=/run/office-runner" in seat and "chmod 0700 /run/office-runner" in seat
     assert "COPY gate" not in seat and "COPY keyproxy" not in seat                   # no gate or key code in a seat
+    # the root runner is started in WORKDIR /seat (seat-writable): python must never import from the cwd
+    assert "PYTHONSAFEPATH=1" in seat and "cd / || exit 70" in seat and "exec python3 -P -m runner" in seat
     assert re.search(r"^USER 1103:1103$", gw, re.M)
     ignore = (ROOT / ".containerignore").read_text().split()
     assert ".git" in ignore and ".venv" in ignore and "gate/_gen" in ignore

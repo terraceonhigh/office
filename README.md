@@ -115,7 +115,7 @@ The boundary is the walls around the seat, not anything inside it:
 
 ```sh
 python -m runner check [--config FILE]                           # load-time checks only; exit 0 or 2
-python -m runner run   [--config FILE] [--seat-dir DIR] PROMPT    # e.g. podman exec seat-X python3 -m runner run "..."
+python -m runner run   [--config FILE] [--seat-dir DIR] PROMPT    # in the seat image: podman exec seat-X office-runner run "..."
 ```
 
 **The engine array.** One ordered array per seat, in `/run/office/engines.toml` (or `OFFICE_ENGINES_FILE`). The
@@ -472,7 +472,7 @@ without a shell, in its own session, killed at `job_timeout_s`. The runner's `--
 `job_timeout_s` (by 10%, at most 60 s), so the runner stops the job itself (exit 6) and the adapter's SIGTERM is only a
 backstop.
 
-The runner argv is required, for example `["podman", "exec", "seat-x", "python3", "-m", "runner"]`. There is no
+The runner argv is required, for example `["podman", "exec", "seat-x", "office-runner"]`. There is no
 default: a local `python -m runner` would give the model a shell on the adapter's host, with no container wall,
 where it could read the webhook secret and every seat's JWT.
 

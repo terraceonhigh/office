@@ -47,7 +47,7 @@
     engines = "/etc/office/engines/researcher.toml"      # the seat's runner config (host path), read for data classes
     seat_dir = "/srv/office/seats/researcher"            # host path; .runner.lock is probed here
     jwt_file = "/etc/office/seats/researcher.jwt"        # outbound actions for this seat's jobs (actor = the seat)
-    runner = ["podman", "exec", "seat-researcher", "python3", "-m", "runner"]   # required: argv, no shell
+    runner = ["podman", "exec", "seat-researcher", "office-runner"]   # required: argv, no shell
     # runner_config = "/run/office/engines.toml"         # the paths as the runner sees them (default: as above)
     # runner_seat_dir = "/seat"
     # state_dir = "/srv/office/runner/researcher"        # the runner's state dir (host path; .runner.lock is probed
@@ -188,7 +188,7 @@ def _seat(i: int, d) -> Seat:
     attrs = frozenset(_str_list(d.get("attrs", []), ATTR, f"{where}.attrs"))
     engines, seat_dir, jwt = (_abs(d, k, where) for k in ("engines", "seat_dir", "jwt_file"))
     if "runner" not in d:            # no default: a local `python -m runner` gives the model a shell on this host,
-        raise ConfigError(f"{where}.runner: required (e.g. podman exec seat-<name> python3 -m runner); a local "
+        raise ConfigError(f"{where}.runner: required (e.g. podman exec seat-<name> office-runner); a local "
                           f"runner has no container wall and could read the adapter's secret and every seat's JWT")
     runner = _argv(d["runner"], f"{where}.runner")
     env = d.get("env", {})

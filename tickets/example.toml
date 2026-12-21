@@ -32,6 +32,6 @@ attrs = ["python", "docs"]
 engines = "/etc/office/engines/researcher.toml"
 seat_dir = "/srv/office/seats/researcher"
 jwt_file = "/etc/office/seats/researcher.jwt"
-runner = ["podman", "exec", "seat-researcher", "python3", "-m", "runner"]
+runner = ["podman", "exec", "seat-researcher", "office-runner"]
 runner_config = "/run/office/engines.toml"
 runner_seat_dir = "/seat"

@@ -43,6 +43,7 @@ import queue
 import secrets
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -168,17 +169,47 @@ class JobResult:
                 "attempts": [a.__dict__ for a in self.attempts]}
 
 
-def _tail_lines(path: Path, n: int, max_bytes: int = 256 << 10) -> list[str]:
+def _seat_file_tail(seat_dir: Path, rel: Path, max_bytes: int = 256 << 10) -> tuple[bytes, bool] | None:
+    """The last max_bytes of a seat-written file and whether it was cut, or None if missing or unusable. Opened one
+    component at a time with O_NOFOLLOW, and the file with O_NONBLOCK: a symlink is refused (the runner may be root
+    with DAC_OVERRIDE, so following one would read files the seat can't) and so is a FIFO (a blocking open would
+    hang the runner)."""
+    cloexec, nofollow = getattr(os, "O_CLOEXEC", 0), getattr(os, "O_NOFOLLOW", 0)
+    dflags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | nofollow | cloexec
+    fds: list[int] = []
     try:
-        with open(path, "rb") as f:
-            f.seek(0, os.SEEK_END)
-            size = f.tell()
-            f.seek(max(0, size - max_bytes))
-            data = f.read()
+        fds.append(os.open(seat_dir, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | cloexec))
+        for part in rel.parts[:-1]:
+            fds.append(os.open(part, dflags, dir_fd=fds[-1]))
+        fds.append(os.open(rel.parts[-1], os.O_RDONLY | nofollow | getattr(os, "O_NONBLOCK", 0) | cloexec,
+                           dir_fd=fds[-1]))
+        fd = fds[-1]
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        os.lseek(fd, max(0, st.st_size - max_bytes), os.SEEK_SET)
+        parts, got = [], 0
+        while got < max_bytes:
+            chunk = os.read(fd, min(1 << 16, max_bytes - got))
+            if not chunk:
+                break
+            parts.append(chunk)
+            got += len(chunk)
+        return b"".join(parts), st.st_size > max_bytes
     except OSError:
+        return None
+    finally:
+        for fd in reversed(fds):
+            os.close(fd)
+
+
+def _tail_lines(seat_dir: Path, rel: Path, n: int, max_bytes: int = 256 << 10) -> list[str]:
+    got = _seat_file_tail(seat_dir, rel, max_bytes)
+    if got is None:
         return []
+    data, cut = got
     lines = data.decode("utf-8", "replace").splitlines()
-    if size > max_bytes and lines:
+    if cut and lines:
         lines = lines[1:]                                   # first line is probably cut
     return lines[-n:] if n > 0 else []
 
@@ -254,11 +285,9 @@ class Runner:
             pass
 
     def context_prompt(self, prompt: str, engine: Engine, why: str, note: str = "") -> str:
-        try:
-            handover = (self.seat_dir / "handover.md").read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            handover = "(no handover.md)"
-        cmds = "\n".join(_tail_lines(self.seat_dir / COMMANDS_LOG, self.context_lines)) or "(none)"
+        got = _seat_file_tail(self.seat_dir, Path("handover.md"), max(4 * self.context_max_chars, 4096))
+        handover = got[0].decode("utf-8", "replace") if got else "(no handover.md)"
+        cmds = "\n".join(_tail_lines(self.seat_dir, COMMANDS_LOG, self.context_lines)) or "(none)"
         handover, cmds = handover.replace("\x00", ""), cmds.replace("\x00", "")   # seat-written; NUL breaks argv
         half = self.context_max_chars // 2
         handover = handover if len(handover) <= half else "[...]\n" + handover[-half:]
