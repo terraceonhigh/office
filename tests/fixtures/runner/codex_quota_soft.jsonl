@@ -1,0 +1,4 @@
+{"type":"thread.started","thread_id":"THREAD"}
+{"type":"turn.started"}
+{"type": "event_msg", "payload": {"type": "token_count", "rate_limits": {"limit_id": "codex", "limit_name": null, "primary": {"used_percent": 91.0, "window_minutes": 300, "resets_at": 1900000000}, "secondary": {"used_percent": 10.0, "window_minutes": 10080, "resets_at": 1900500000}, "credits": {"has_credits": false, "unlimited": false, "balance": null}, "plan_type": "PLAN", "rate_limit_reached_type": null}}}
+{"type":"turn.completed","usage":{"input_tokens":1,"cached_input_tokens":0,"output_tokens":1}}

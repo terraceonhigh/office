@@ -1,0 +1,25 @@
+# Runner fixtures (recorded shapes, placeholder content)
+
+Event streams replayed by the fake `claude` / `codex` in `tests/test_runner.py`. Every text, id, model and time is
+a placeholder (`TEXT`, `SESSION`, `THREAD`, `MODEL`, epoch `1900000000`); no conversation content was copied.
+
+Where each shape comes from (21 Dec 2026, offline):
+- codex exec --json event names `thread.started`, `turn.started`, `turn.completed`, `turn.failed`, `item.*`,
+  `error`: present in the codex 0.172.0 binary. `turn.failed.error.message` / `error.message` field names and the
+  `usage` body: [A] (from upstream exec docs as remembered, not observed live).
+- codex `rate_limits` body (`primary`/`secondary` `used_percent`, `window_minutes`, `resets_at`): copied in
+  structure from local `~/.codex/sessions` rollout `event_msg`/`token_count` records. Whether `exec --json` emits it
+  at all is [A]; the classifier also accepts it at the top level.
+- codex error texts ("You've hit your usage limit", "401 Unauthorized", "stream disconnected ... 503",
+  "ran out of room in the model's context window"): [A].
+- claude stream-json `system/init`, `assistant`, `result` (`subtype`, `is_error`, `result`): [A] shape as
+  documented for `claude -p --output-format stream-json`. `stream-json requires --verbose` was confirmed with the
+  2.1.353 binary.
+- claude `assistant.error` values `authentication_failed`, `rate_limit`, `server_error`, `billing_error`: seen as
+  the top-level `error` field on API-error assistant records in local Claude Code transcripts (`authentication_failed`
+  observed; the others [A]).
+- claude `rate_limit_event` / `rate_limit_info` with `status` (`allowed`/`allowed_warning`/`rejected`),
+  `utilization` (0..1) and `resetsAt` (unix s): names present in the 2.1.353 binary and its help text; the
+  exact nesting is [A]. `system/api_retry` fields: [A].
+- claude usage-limit result text `"Claude AI usage limit reached|<epoch>"` and `"Invalid API key · Please run
+  /login"`: [A] (historic CLI wording).

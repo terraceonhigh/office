@@ -1,0 +1,14 @@
+# keyproxy config for one seat: /etc/office/keyproxy/<seat>.toml (gate host or proxy sidecar only; never mounted
+# in a seat). Run: python -m keyproxy.server --config /etc/office/keyproxy/researcher.toml
+seat = "researcher"
+listen = "127.0.0.1:9081"
+# The proxy's own upstream HTTPS goes out through this CONNECT proxy when it has no direct route (e.g. a sidecar in
+# the seat's pod on the Internal network). Not exercised by the tests.
+# upstream_proxy = "http://office-egress:8888"
+# timeout_s = 600
+# max_body_bytes = 33554432
+
+# Seat baseURL http://127.0.0.1:9081/openrouter/v1  ->  https://openrouter.ai/api/v1
+[routes.openrouter]
+upstream = "https://openrouter.ai/api"
+key_file = "/etc/office/keyproxy/keys/researcher-openrouter.key"   # chmod 600, owned by the proxy user

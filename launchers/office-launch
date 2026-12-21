@@ -1,7 +1,8 @@
 #!/bin/sh
 # office-launch: start one seat's harness with built-in tools off and only the Office MCP.
 # SPEC.md sections 5 and 6, invariant 10. Usage: office-launch argv | run PROMPT | idle
-# Env: OFFICE_ENGINE (claude|codex|opencode), OFFICE_MODEL, OFFICE_SEAT_ROOT; optional OFFICE_EFFORT.
+# Env: OFFICE_ENGINE (claude|codex|opencode), OFFICE_MODEL, OFFICE_SEAT_ROOT; optional OFFICE_EFFORT, and
+# OFFICE_EVENTS=json (set by runner/): claude --output-format stream-json --verbose, codex exec --json.
 # Any bad input: message on stderr, nothing on stdout, exit 2 (fail closed).
 set -u
 
@@ -13,6 +14,7 @@ engine=${OFFICE_ENGINE:-}
 model=${OFFICE_MODEL:-}
 root=${OFFICE_SEAT_ROOT:-}
 effort=${OFFICE_EFFORT:-}
+events=${OFFICE_EVENTS:-}
 
 [ -n "$engine" ] || die "OFFICE_ENGINE is not set"
 [ -n "$model" ] || die "OFFICE_MODEL is not set"
@@ -23,6 +25,7 @@ case $root in *[!A-Za-z0-9_./-]*) die "OFFICE_SEAT_ROOT has unsupported characte
 # unnormalised as --seat-root and CODEX_HOME, so '/seat/..' would point the MCP server at '/'.
 case "$root/" in */./*|*/../*|*//*) die "OFFICE_SEAT_ROOT must be a normalised path (no '.', '..', '//', trailing '/')" ;; esac
 case $model in -*) die "OFFICE_MODEL must not start with '-'" ;; esac
+case $events in ''|json) ;; *) die "OFFICE_EVENTS must be empty or 'json'" ;; esac
 if [ -n "$effort" ]; then
     case $effort in *[!a-z]*) die "OFFICE_EFFORT must be lowercase letters only" ;; esac
 fi
@@ -59,13 +62,18 @@ claude)
     [ -r "$cfg" ] || die "missing $cfg"
     # Harness-side backstop: an MCP call that outlives the seat ceiling (+60 s) errors out instead of hanging.
     export MCP_TOOL_TIMEOUT=$(( (${OFFICE_BASH_MAX_TIMEOUT_S:-900} + 60) * 1000 ))
-    set -- claude -p --model "$model" --tools "" --strict-mcp-config --mcp-config "$cfg" \
+    set -- claude -p
+    # stream-json with -p requires --verbose (claude 2.1.353 refuses it otherwise).
+    [ -z "$events" ] || set -- "$@" --output-format stream-json --verbose
+    set -- "$@" --model "$model" --tools "" --strict-mcp-config --mcp-config "$cfg" \
         --allowedTools mcp__office__bash --permission-mode dontAsk
     ;;
 codex)
     args_json=$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1:], separators=(",", ":")))' \
         -m office_bash.server --seat-root "$root" </dev/null) || die "python3 failed"
-    set -- codex exec -m "$model" -s read-only \
+    set -- codex exec
+    [ -z "$events" ] || set -- "$@" --json
+    set -- "$@" -m "$model" -s read-only \
         -c 'mcp_servers.office.command="python3"' \
         -c "mcp_servers.office.args=$args_json" \
         -c 'mcp_servers.office.default_tools_approval_mode="approve"' \

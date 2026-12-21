@@ -1,0 +1,4 @@
+{"type":"thread.started","thread_id":"THREAD"}
+{"type":"turn.started"}
+{"type":"error","message":"unexpected status 401 Unauthorized: TEXT"}
+{"type":"turn.failed","error":{"message":"unexpected status 401 Unauthorized: TEXT"}}

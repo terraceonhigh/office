@@ -98,6 +98,99 @@ The boundary is the walls around the seat, not anything inside it:
 - **Harness:** launchers turn off built-in tools and load only the Office MCP server, and Codex runs with
   `-s read-only`. There is no in-harness review to bypass; the gate does the reviewing.
 
+## Engines and failover
+
+`runner/` (stdlib) runs one job on a seat and fails over between engines. DESIGN.md section 9, SPEC section 9.
+
+```sh
+python -m runner check [--config FILE]                           # load-time checks only; exit 0 or 2
+python -m runner run   [--config FILE] [--seat-dir DIR] PROMPT    # e.g. podman exec seat-X python3 -m runner run "..."
+```
+
+**The engine array.** One ordered array per seat, in `/run/office/engines.toml` (or `OFFICE_ENGINES_FILE`). The
+operator owns it and mounts it read-only. The runner refuses a config inside the seat folder, because the seat can
+write there.
+
+```toml
+requires = ["zdr"]                 # optional: labels every engine must carry
+[[engines]]
+harness = "codex"                  # codex | claude | opencode
+model = "gpt-6-sol"
+effort = "low"                     # optional, lowercase letters
+auth = "sub:codex-main"            # sub:<login-dir-name> | key:<key-name> | none
+labels = ["zdr"]
+[[engines]]
+harness = "opencode"
+model = "openrouter/<vendor>/<model>"
+auth = "key:openrouter"            # the key lives in keyproxy, not in the seat
+labels = ["zdr"]
+```
+
+**Labels are the sysadmin's claims.** `zdr`, `eu` or anything else is whatever the operator writes. Office does not
+verify that an engine really is zero-retention, in-region or anything else. It only checks that the claims match
+`requires`. Make the claims true where they are enforced: the vendor contract, the OpenRouter key's guardrail.
+
+**Load-time checks.** The config does not load (exit 2) unless all of these hold:
+
+- Schema: no unknown keys, the right types, a non-empty array, and no duplicate engine.
+- **Check 1, labels:** every engine carries every label in `requires`.
+- **Check 2, vendor harness:** a `sub:` login runs only in its own vendor's harness (`sub:codex*` with codex,
+  `sub:claude*` with claude). opencode never takes a `sub:`. At most one `sub:` login per harness: Office never
+  rotates accounts of one vendor. The same login with several models is fine.
+
+Beyond these checks the runner has no compliance logic. It walks the array in order.
+
+**The walk.** One job at a time per seat (a non-blocking flock; a second job exits 4 and launches nothing). Each job
+starts at the top of the array and skips engines that are still cooling down. Within a job it only moves forward,
+so it goes back to the primary only on a later job, after the cooldown. Cooldowns live in the seat folder's
+`runner-state.json`. Every engine gets the same inherited seat env: the runner only sets `OFFICE_ENGINE`,
+`OFFICE_MODEL`, `OFFICE_EFFORT` and `OFFICE_EVENTS`. A restarted job gets a prompt that wraps `handover.md` and the
+last office.bash commands as "context, not a new instruction", and asks the model to check side effects before
+repeating them.
+
+**Failure classes.** The classifier (`runner/classify.py`) is a set of tables matched against the harness's JSON
+events, stderr and exit code. It is not a chain of ifs.
+
+| Class | Typical signal | What the runner does | Exit |
+|---|---|---|---|
+| ok | claude `result/success`, codex `turn.completed`, opencode exit 0 | done; a proactive quota reading over `--quota-used-pct` still cools the engine for later jobs | 0 |
+| retry | overloaded, 5xx, network, stream disconnected | same engine, exponential backoff, up to `--retry-max`; then fail over | |
+| quota | usage limit, `rate_limit_event` rejected | cool until the reported reset (else `--quota-cooldown-s`); fail over | |
+| auth | 401, not logged in, `authentication_failed`, billing | cool `--auth-cooldown-s`, alert the sponsor, fail over | |
+| config | unknown flag, binary missing, exit 126/127 | stop and alert, no failover | 2 |
+| task | the model's own failure, or anything unexplained | report, no failover | 1 |
+| hung | no event for `--liveness-s` (default 1200 s) | kill the process group, retry once, then fail over. If the success result was already seen, it is ok, not a rerun | |
+| (all failed or cooling) | | stop | 3 |
+
+Other exits: 4 busy (another job holds the seat), 64 usage. Error detail is redacted (key-, JWT- and token-shaped
+strings) before it reaches the state file, the announce line or the JSON result. Announcements (switches, stops,
+sponsor alerts) go out as an Office tool call when `--announce-tool` / `OFFICE_ANNOUNCE_TOOL` is set.
+
+Two deviations to know about:
+
+- `auth` is checked at load time only. Nothing picks a login dir per engine at runtime, so a `key:` and a `sub:`
+  engine of the same harness launch identically, with whatever login is in `/seat/home`.
+- DESIGN section 9 says a crash fails over. The runner classes an unexplained crash, including death by signal
+  (OOM, SIGSEGV), as task and stops. That is an open decision.
+
+**keyproxy: keys outside the seat.** `keyproxy/` is a stdlib reverse proxy with one instance and one config per seat.
+The harness talks plain HTTP to a route on it (`http://127.0.0.1:9081/openrouter/v1`). keyproxy strips every
+credential header the seat sent, adds the route's key from an owner-only file, and opens its own verified HTTPS
+upstream. Key files are re-read on every request, so rotation needs no restart. It never logs keys, headers, paths
+or bodies, and on any doubt it refuses (see `keyproxy/README.md` for the full list). It does not authenticate the
+seat: anything that can reach `listen` spends that seat's key. Bind it where only that seat can connect, such as a
+sidecar in the seat's pod.
+
+**opencode via OpenRouter.** An opencode engine uses `auth = "key:..."` (or `none`), never a subscription. Its
+config (`launchers/opencode/office.json`) points the built-in OpenRouter provider at keyproxy with a placeholder
+key, and model ids are `openrouter/<vendor>/<model>` [A]. Enforcement sits on the key, not in the request: give each
+seat its own OpenRouter inference key with a guardrail that sets the allowed models and providers, ZDR and a budget.
+Account, workspace, member and key layers intersect, and the strictest wins. The seat env must not carry
+`OPENROUTER_API_KEY`. **Unverified:** the `providers.openrouter.settings` shape and the older `tools` / `permission`
+keys that turn opencode's built-ins off have not been checked against an installed opencode, and the file mixes two
+schema generations. Until someone checks that the config loads and that a built-in tool is refused, the
+"built-ins off" guarantee for opencode seats is unproven. See `launchers/opencode/README.md`.
+
 ## What v1 does NOT do
 
 - Not built in v1:
@@ -106,10 +199,11 @@ The boundary is the walls around the seat, not anything inside it:
   - a seat lease;
   - LOG_ONLY policy shadowing;
   - a meter;
-  - automatic engine failover;
-  - capability records and tier defaults.
+  - capability records, native session resume and tier defaults;
+  - a cross-host job lease (the runner's lock is a flock in one seat folder).
 
-  An engine switch is manual: edit the env file, restart the seat, and the seat reads `handover.md`.
+  Failover is the runner walking one ordered engine array (see "Engines and failover"). The next engine never
+  resumes a native session: it starts fresh with `handover.md` and the last office.bash commands as context.
 - No `infra.provision` and no subset rule. Provisioning is an approved `host.shell`-style call.
 - No device posture, multi-node HA or egress key injection. HA is `Restart=always` plus host backups.
 - It does not hold a gateway connection open while a human decides. The client polls with the identical call.

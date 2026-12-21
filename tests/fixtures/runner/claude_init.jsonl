@@ -1,0 +1,1 @@
+{"type":"system","subtype":"init","session_id":"SESSION","model":"MODEL","tools":["mcp__office__bash"],"mcp_servers":[{"name":"office","status":"connected"}]}

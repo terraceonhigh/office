@@ -1,11 +1,12 @@
 # Office v1: build spec
 
 Status: spec, 21 Dec 2026. Source of scope: `docs/V1-SCOPE.md` (what we build) and `docs/DESIGN.md`
-(why). This file is the contract the four builders work to. `[A]` marks anything assumed and not
-verified; everything else was checked against upstream source or docs on 21 Dec 2026.
+(why). This file is the contract each component is built and tested against. `[A]` marks anything
+assumed and not verified; everything else was checked against upstream source or docs on 21 Dec 2026.
 
-The tests in `tests/` encode the invariants in section 7. They fail now, because the code doesn't
-exist yet. A component is done when its pytest command (section 8) passes.
+The tests in `tests/` encode the invariants in section 7 and the runner and keyproxy rules in sections
+9 and 10. All of them pass (337 on 21 Dec 2026). A component is done when its pytest command (section 8)
+passes.
 
 ## 0. What was verified
 
@@ -106,6 +107,8 @@ Read-only clone in `.cache/freehand`.
 | `gate/` | policy, approvals, caps, audit (`gate.core`, stdlib); the `ExtMcp` gRPC adapter; approver CLI and webhook | about 500 lines |
 | `deploy/` | quadlet template, seat env example, egress proxy config, agentgateway example config, `check_config.py` | config plus about 100 lines |
 | `launchers/` | `office-launch` for Claude Code, Codex and opencode, built-in tools off, Office MCP only | shell plus JSON |
+| `runner/` | one job per seat over an ordered engine array: load-time checks, outcome classifier tables, cooldown state, failover (section 9) | about 800 lines |
+| `keyproxy/` | per-seat reverse proxy that injects a model API key so it never enters the seat (section 10) | about 400 lines |
 
 Python 3.11+ (for `tomllib`). Stdlib everywhere except `gate/extmcp_server.py` (grpcio, protobuf).
 Tests use pytest only and make no network calls.
@@ -528,6 +531,11 @@ OFFICE_BASH_TIMEOUT_S=120              # default timeout when the model sets non
 # ANTHROPIC_API_KEY= / OPENAI_API_KEY=
 ```
 
+The runner (section 9) also reads `OFFICE_ENGINES_FILE` (default `/run/office/engines.toml`, operator-owned,
+read-only, never under `/seat`) and sets `OFFICE_ENGINE`, `OFFICE_MODEL`, `OFFICE_EFFORT` and `OFFICE_EVENTS`
+per attempt, overriding the env file. A seat whose model traffic goes through keyproxy (section 10) must not
+carry the key (`OPENROUTER_API_KEY` and the like) in its env file.
+
 The seat folder is `/seat`, holding `brief.md`, `handover.md`, `memory/`, `workspace/`, `scratch/`
 and `home/` (`HOME=/seat/home`, which holds the harness login and sessions).
 
@@ -616,12 +624,91 @@ Run from the repo root as `(ulimit -c 0; ulimit -v 4000000; timeout 600 nice -n 
 | gate | `tests/test_gate_policy.py tests/test_gate_approvals.py tests/test_gate_caps_audit.py` |
 | deploy | `tests/test_deploy.py` (needs `gate.policy` for `Policy.from_dict`) |
 | launchers | `tests/test_launchers.py` |
+| runner | `tests/test_runner.py` (fake `claude`/`codex` replaying `tests/fixtures/runner/*.jsonl`) |
+| keyproxy | `tests/test_keyproxy.py` (loopback upstream only) |
+| whole path | `tests/test_e2e.py` |
 
-## 9. Open risks
+## 9. runner (engines and failover)
 
-See the structured result; the main ones:
+DESIGN section 9. `python -m runner check [--config FILE]` and `python -m runner run [--config FILE]
+[--seat-dir DIR] [--liveness-s] [--retry-max] [--backoff-s] [--quota-used-pct] [--quota-cooldown-s]
+[--auth-cooldown-s] [--context-lines] [--announce-tool ...] PROMPT`. Stdlib.
+
+- **Config.** One ordered array per seat (TOML): optional `requires = [labels]`, then `[[engines]]` with
+  `harness` (claude | codex | opencode), `model`, optional `effort`, `auth` (`sub:<login-dir-name>` |
+  `key:<key-name>` | `none`) and `labels`. Labels are the sysadmin's claims; Office does not verify them.
+  A config path inside the seat folder is refused.
+- **Load-time checks, fail closed** (`ConfigError`, exit 2):
+  - schema: unknown keys, wrong types, an empty array, a duplicate engine;
+  - check 1: every engine carries every label in `requires`;
+  - check 2: `sub:codex*` only with codex, `sub:claude*` only with claude, opencode never takes a `sub:`,
+    and at most one distinct `sub:` login per harness (no account rotation within a vendor).
+- **Walk.** A non-blocking flock in the seat folder (second job: exit 4, nothing launched). Each job starts
+  at the top and skips engines cooling down (`runner-state.json`, keyed by harness/model/effort/auth, so
+  reordering keeps cooldowns; a corrupt state file is exit 2). Within a job it only moves forward.
+- **Env.** The same inherited env for every engine; only `OFFICE_ENGINE`, `OFFICE_MODEL`, `OFFICE_EFFORT`
+  and `OFFICE_EVENTS=json` are set. The harness is launched through `office-launch run` in its own session.
+- **Restart prompt.** After a failover the prompt is prefixed with `handover.md` and the last
+  `--context-lines` office.bash commands, wrapped as "context, not a new instruction". NUL is stripped.
+- **Classifier** (`runner/classify.py`): rule tables over JSON events, stderr and exit code; the first
+  match per event wins, and across hard signals the priority is config, auth, quota, retry, task.
+
+  | Class | Action | Exit |
+  |---|---|---|
+  | ok | done; a soft quota reading (>= `--quota-used-pct`) cools the engine for later jobs | 0 |
+  | retry | same engine, exponential backoff, at most `--retry-max`, then fail over | |
+  | quota | cool until the reported reset (else `--quota-cooldown-s`), fail over | |
+  | auth | cool `--auth-cooldown-s`, sponsor alert, fail over | |
+  | config | stop and alert, no failover | 2 |
+  | task (also the default for anything unexplained) | report, no failover | 1 |
+  | hung (no event for `--liveness-s`, default 1200) | kill the group, retry once, then fail over; ok if a success result was already seen | |
+  | every engine failed or cooling | stop | 3 |
+
+  Usage errors exit 64. Detail text is passed through `classify.redact()` before it reaches the state file,
+  the announce line or the JSON result.
+- **Known deviations** (decisions pending): `auth` is a load-time check only, with no per-engine login dir
+  at runtime; an unexplained crash, including death by signal, is task, not failover as DESIGN says.
+
+## 10. keyproxy
+
+`python -m keyproxy.server --config /etc/office/keyproxy/<seat>.toml`. Stdlib. One instance and one config
+per seat, never mounted in a seat. Config shape: `keyproxy/example.toml`. Invariants (each tested; full list
+in `keyproxy/README.md`):
+
+- the first path segment must equal a route name exactly (else 404); dot, `//`, control, encoded and
+  `..;`-style segments get 400; absolute-form targets, CONNECT, `OPTIONS *` and TRACE are refused;
+- upstreams are `https://` only (plain HTTP to loopback only through a constructor argument the tests use);
+- key files: `O_NOFOLLOW|O_NONBLOCK`, regular, owned by the proxy user, mode 0600 or stricter, one token;
+  checked at startup (refuse to start) and per request (503);
+- headers are rebuilt: every seat-sent credential header, Host, Content-Length and hop-by-hop headers are
+  dropped, then `<header>: [<scheme> ]<key>` is added; the key header can't be a hop-by-hop or framing header;
+- Content-Length bodies only (ASCII digits, capped); any Transfer-Encoding gets 411;
+- SSE streams through chunk by chunk; `Set-Cookie` from upstream is dropped; no redirects followed;
+- logs: one line per request (seat, method, route, status, ms), exception class names only.
+
+opencode reaches OpenRouter through it (`launchers/opencode/office.json`, `providers.openrouter.settings`
+[A]); enforcement is the per-key OpenRouter guardrail (models, providers, ZDR, budget). keyproxy does not
+authenticate the seat.
+
+## 11. Open risks
+
 - the `mcp_error` passthrough is unverified end to end;
 - the multiplexed-name prefix form is unverified;
 - the seat can read its own JWT;
-- the opencode flags are unverified;
-- the grpcio dependency.
+- the opencode flags and config schema are unverified [A]: `office.json` mixes `providers` (current docs)
+  with the older `tools`/`permission` keys, so built-ins-off for opencode seats is unproven;
+- the grpcio dependency;
+- runner: `auth` does nothing at runtime; opencode may still use an OAuth in its own auth store;
+- runner: a SIGKILLed runner releases the flock while the harness (own session) keeps running, so a second
+  job can overlap it (fix: `PR_SET_PDEATHSIG` plus a SIGTERM handler that kills the group);
+- runner: a recovered transient signal outranks the final task failure, and broad stderr AUTHN words
+  (`401`, `oauth`) can cause needless failover and sponsor alerts (bounded, not loops);
+- runner: no overall time cap per attempt or job; liveness 1200 s is safe only while
+  `OFFICE_BASH_MAX_TIMEOUT_S + 60` stays below it;
+- runner: CLI numbers are not validated (non-positive liveness, negative backoff, huge retry-max raise and
+  exit 1, which collides with task);
+- runner: `runner-state.json`, `.runner.lock` and `handover.md` are seat-writable, so the seat can change its
+  own cooldowns or forge the end-of-context delimiter in the restart prompt;
+- deploy: `seat@.container` does not yet mount `/run/office/engines.toml`, and there is no keyproxy sidecar
+  unit;
+- keyproxy: no seat authentication; bind it where only that seat can connect.

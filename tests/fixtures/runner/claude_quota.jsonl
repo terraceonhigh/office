@@ -1,0 +1,4 @@
+{"type":"system","subtype":"init","session_id":"SESSION","model":"MODEL","tools":["mcp__office__bash"],"mcp_servers":[{"name":"office","status":"connected"}]}
+{"type": "rate_limit_event", "rate_limit_info": {"status": "rejected", "resetsAt": 1900000000, "rateLimitType": "five_hour", "utilization": 1.0}, "session_id": "SESSION"}
+{"type": "assistant", "message": {"id": "MSG", "type": "message", "role": "assistant", "model": "<synthetic>", "content": [{"type": "text", "text": "TEXT"}]}, "error": "rate_limit", "session_id": "SESSION"}
+{"type": "result", "subtype": "success", "is_error": true, "duration_ms": 1, "num_turns": 1, "result": "Claude AI usage limit reached|1900000000", "session_id": "SESSION", "total_cost_usd": 0, "usage": {"input_tokens": 1, "output_tokens": 1}}

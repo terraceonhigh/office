@@ -1,0 +1,563 @@
+"""runner: engine config load-time checks, table classifier on recorded shapes, failover, cooldown, liveness.
+DESIGN.md section 9. Network-free: fake `claude` / `codex` binaries on PATH replay tests/fixtures/runner/*.jsonl,
+launched through the real launchers/office-launch (so the stream flags and argv conventions are exercised)."""
+import fcntl
+import json
+import os
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+from runner import classify as C
+from runner.config import ConfigError, from_dict, load
+from runner.run import EXIT_BUSY, EXIT_CONFIG, EXIT_EXHAUSTED, EXIT_OK, EXIT_TASK, LOCK_NAME, STATE_NAME, Runner, main
+
+ROOT = Path(__file__).resolve().parent.parent
+FIX = ROOT / "tests" / "fixtures" / "runner"
+LAUNCH = ROOT / "launchers" / "office-launch"
+RESET = 1900000000.0
+
+FAKE = r"""#!/usr/bin/env python3
+import json, os, subprocess, sys, time
+d = os.environ["FAKE_DIR"]
+name = os.path.basename(sys.argv[0]); a = sys.argv[1:]
+model = a[a.index("--model" if name == "claude" else "-m") + 1]
+need = {"claude": ["--output-format", "stream-json", "--verbose"], "codex": ["--json"]}[name]
+if not all(x in a for x in need):
+    print("fake: event-stream flags missing", file=sys.stderr); sys.exit(97)
+log = os.path.join(d, "launches.jsonl")
+n = 0
+if os.path.exists(log):
+    n = sum(1 for l in open(log) if json.loads(l)["engine"] == f"{name}/{model}")
+with open(log, "a") as f:
+    f.write(json.dumps({"engine": f"{name}/{model}", "argv": a, "prompt": a[-1],
+                        "env": {k: v for k, v in os.environ.items() if k.startswith("OFFICE_")}}) + "\n")
+steps = json.load(open(os.path.join(d, f"{name}-{model}.json")))
+step = steps[min(n, len(steps) - 1)]
+for line in open(os.path.join(os.environ["FIX_DIR"], step.get("fixture", "empty.jsonl"))):
+    sys.stdout.write(line); sys.stdout.flush()
+if step.get("hang") or step.get("linger"):
+    p = subprocess.Popen(["sleep", "30"])          # inherits stdout
+    open(os.path.join(d, f"grandchild-{n}.pid"), "w").write(str(p.pid))
+    if step.get("hang"):
+        p.wait()
+sys.stderr.write(step.get("stderr", ""))
+sys.exit(step.get("exit", 0))
+"""
+
+
+class Clock:
+    def __init__(self, t=RESET - 10_000):
+        self.t = t
+
+    def __call__(self):
+        return self.t
+
+
+@pytest.fixture
+def rig(tmp_path):
+    b = tmp_path / "bin"
+    b.mkdir()
+    for n in ("claude", "codex"):
+        (b / n).write_text(FAKE)
+        (b / n).chmod(0o755)
+    fake = tmp_path / "fake"
+    fake.mkdir()
+    seat = tmp_path / "seat"
+    seat.mkdir()
+    (tmp_path / "home").mkdir()
+    env = {"PATH": f"{b}:{os.environ.get('PATH', '/usr/bin:/bin')}", "HOME": str(tmp_path / "home"),
+           "OFFICE_SEAT": "researcher", "OFFICE_SEAT_ROOT": "/seat", "FAKE_DIR": str(fake), "FIX_DIR": str(FIX),
+           "OFFICE_SEAT_JWT_FILE": "/run/office/seat.jwt"}
+
+    class Rig:
+        pass
+
+    r = Rig()
+    r.tmp, r.fake, r.seat, r.env, r.clock = tmp_path, fake, seat, env, Clock()
+    r.sleeps, r.lines = [], []
+
+    def script(engine, *steps):
+        (fake / f"{engine.replace('/', '-')}.json").write_text(json.dumps(list(steps)))
+
+    def launches(engine=None):
+        p = fake / "launches.jsonl"
+        rows = [json.loads(l) for l in p.read_text().splitlines()] if p.exists() else []
+        return [x for x in rows if engine is None or x["engine"] == engine]
+
+    def runner(engines, **kw):
+        kw.setdefault("liveness_s", 20)
+        return Runner(engines, seat, env=env, clock=r.clock, sleep=r.sleeps.append, announce=r.lines.append,
+                      backoff_s=2, **kw)
+
+    r.script, r.launches, r.runner = script, launches, runner
+    return r
+
+
+def engines(*specs, requires=()):
+    out = []
+    for s in specs:
+        h, m = s.split("/")
+        out.append({"harness": h, "model": m, "auth": "none", "labels": list(requires)})
+    return from_dict({"requires": list(requires), "engines": out})
+
+
+TWO = ("claude/m1", "codex/m2")
+
+
+# --- config: schema and the two load-time checks ---------------------------------------------------------
+
+def test_config_loads_ordered_array(tmp_path):
+    p = tmp_path / "engines.toml"
+    p.write_text('requires = ["zdr"]\n'
+                 '[[engines]]\nharness = "claude"\nmodel = "opus"\nauth = "sub:claude-main"\nlabels = ["zdr", "tee"]\n'
+                 '[[engines]]\nharness = "codex"\nmodel = "gpt"\neffort = "low"\nauth = "sub:codex-main"\nlabels = ["zdr"]\n'
+                 '[[engines]]\nharness = "opencode"\nmodel = "humboldt/qwen"\nauth = "none"\nlabels = ["zdr", "onprem"]\n'
+                 '[[engines]]\nharness = "claude"\nmodel = "sonnet"\nauth = "key:anthropic-office"\nlabels = ["zdr"]\n')
+    c = load(p)
+    assert [e.harness for e in c.engines] == ["claude", "codex", "opencode", "claude"]
+    assert c.engines[1].effort == "low" and c.requires == ("zdr",)
+
+
+def test_check1_required_labels():
+    with pytest.raises(ConfigError, match="lacks required labels"):
+        from_dict({"requires": ["zdr"], "engines": [
+            {"harness": "claude", "model": "a", "auth": "none", "labels": ["zdr"]},
+            {"harness": "codex", "model": "b", "auth": "none", "labels": ["tee"]}]})
+    with pytest.raises(ConfigError, match="lacks required labels"):
+        from_dict({"requires": ["zdr"], "engines": [{"harness": "codex", "model": "b", "auth": "none"}]})
+
+
+@pytest.mark.parametrize("harness,auth", [("codex", "sub:claude-main"), ("claude", "sub:codex-main"),
+                                          ("opencode", "sub:codex-main"), ("opencode", "sub:claude-main"),
+                                          ("codex", "sub:personal"), ("claude", "sub:main-claude")])
+def test_check2_subscription_only_in_its_vendor_harness(harness, auth):
+    with pytest.raises(ConfigError, match="subscription"):
+        from_dict({"engines": [{"harness": harness, "model": "m", "auth": auth}]})
+
+
+@pytest.mark.parametrize("harness,auth", [("codex", "sub:codex"), ("codex", "sub:codex-2"), ("claude", "sub:claude-x"),
+                                          ("opencode", "key:or"), ("opencode", "none"), ("claude", "key:k")])
+def test_check2_allowed(harness, auth):
+    from_dict({"engines": [{"harness": harness, "model": "m", "auth": auth}]})
+
+
+@pytest.mark.parametrize("d", [
+    {}, {"engines": []}, {"engines": "x"}, {"engines": [{}]},
+    {"engines": [{"harness": "gemini", "model": "m", "auth": "none"}]},
+    {"engines": [{"harness": "codex", "auth": "none"}]},
+    {"engines": [{"harness": "codex", "model": "-x", "auth": "none"}]},
+    {"engines": [{"harness": "codex", "model": "m", "auth": "none", "effort": "High"}]},
+    {"engines": [{"harness": "codex", "model": "m"}]},
+    {"engines": [{"harness": "codex", "model": "m", "auth": "token:x"}]},
+    {"engines": [{"harness": "codex", "model": "m", "auth": "none", "labels": "zdr"}]},
+    {"engines": [{"harness": "codex", "model": "m", "auth": "none", "sandbox": "off"}]},
+    {"engines": [{"harness": "codex", "model": "m", "auth": "none"}], "liveness_s": 5},
+    {"engines": [{"harness": "codex", "model": "m", "auth": "none"}] * 2},
+    {"requires": "zdr", "engines": [{"harness": "codex", "model": "m", "auth": "none"}]},
+])
+def test_schema_fails_closed(d):
+    with pytest.raises(ConfigError):
+        from_dict(d)
+
+
+def test_bad_toml_fails_closed(tmp_path):
+    p = tmp_path / "e.toml"
+    p.write_text("engines = = 1")
+    with pytest.raises(ConfigError):
+        load(p)
+    with pytest.raises(ConfigError):
+        load(tmp_path / "missing.toml")
+
+
+def test_classifier_is_a_table():
+    for rows in (C.EVENT_RULES, C.STDERR_RULES, C.EXIT_RULES):
+        assert rows and all(len(r) == 4 and isinstance(r[1], dict) and r[2] in C.PRIORITY + (C.OK,) for r in rows)
+
+
+# --- each class, from recorded shapes, through office-launch ----------------------------------------------
+
+CASES = [
+    ("claude", {"fixture": "claude_ok.jsonl"}, C.OK),
+    ("claude", {"fixture": "claude_overloaded.jsonl", "exit": 1}, C.RETRY),
+    ("claude", {"fixture": "claude_quota.jsonl", "exit": 1}, C.QUOTA),
+    ("claude", {"fixture": "claude_auth.jsonl", "exit": 1}, C.AUTH),
+    ("claude", {"fixture": "claude_task.jsonl", "exit": 1}, C.TASK),
+    ("claude", {"stderr": "error: unknown option '--bogus'\n", "exit": 1}, C.CONFIG),
+    ("claude", {"fixture": "claude_init.jsonl"}, C.TASK),                 # exit 0, no result event
+    ("codex", {"fixture": "codex_ok.jsonl"}, C.OK),
+    ("codex", {"fixture": "codex_overloaded.jsonl", "exit": 1}, C.RETRY),
+    ("codex", {"fixture": "codex_quota.jsonl", "exit": 1}, C.QUOTA),
+    ("codex", {"fixture": "codex_auth.jsonl", "exit": 1}, C.AUTH),
+    ("codex", {"fixture": "codex_task.jsonl", "exit": 1}, C.TASK),
+    ("codex", {"stderr": "error: unexpected argument '--bogus' found\n", "exit": 2}, C.CONFIG),
+    ("codex", {"exit": 127}, C.CONFIG),
+    ("codex", {"exit": 1}, C.TASK),                                      # unexplained crash: stop, don't spin
+]
+
+
+@pytest.mark.parametrize("harness,step,want", CASES)
+def test_attempt_classifies_recorded_shapes(rig, harness, step, want):
+    rig.script(f"{harness}/m", step)
+    eng = engines(f"{harness}/m").engines[0]
+    sig, soft = rig.runner(engines(f"{harness}/m")).attempt(eng, "do the task")
+    assert sig.cls == want, sig
+    if (harness, want) == ("claude", C.QUOTA):
+        assert sig.reset_at == RESET
+
+
+@pytest.mark.parametrize("harness", ["claude", "codex"])
+def test_proactive_threshold_job_ok_engine_cools(rig, harness):
+    rig.script(f"{harness}/m", {"fixture": f"{harness}_quota_soft.jsonl"})
+    res = rig.runner(engines(f"{harness}/m")).run("do the task")
+    assert res.status == "ok" and res.exit_code == EXIT_OK
+    st = json.loads((rig.seat / STATE_NAME).read_text())
+    assert st["engines"][f"{harness}/m/-/none"]["cooldown_until"] == RESET
+    rig.script(f"{harness}/m", {"fixture": f"{harness}_ok.jsonl"})
+    assert rig.runner(engines(f"{harness}/m")).run("again please").status == "exhausted"   # cooling: no launch
+    assert len(rig.launches()) == 1
+
+
+def test_threshold_is_policy_not_code(rig):
+    rig.script("codex/m", {"fixture": "codex_quota_soft.jsonl"})
+    rig.runner(engines("codex/m"), quota_used_pct=95).run("do the task")
+    assert "codex/m/-/none" not in json.loads((rig.seat / STATE_NAME).read_text())["engines"]
+
+
+# --- job behaviour ---------------------------------------------------------------------------------------
+
+def test_ok_first_engine_single_launch(rig):
+    rig.script("claude/m1", {"fixture": "claude_ok.jsonl"})
+    res = rig.runner(engines(*TWO)).run("do the task")
+    assert (res.status, res.exit_code, res.engine) == ("ok", 0, "claude/m1/-/none")
+    (l,) = rig.launches()
+    assert l["prompt"] == "do the task"
+    assert l["env"]["OFFICE_ENGINE"] == "claude" and l["env"]["OFFICE_EVENTS"] == "json"
+    assert rig.lines == []
+
+
+def test_retry_bounded_backoff_same_engine(rig):
+    over = {"fixture": "claude_overloaded.jsonl", "exit": 1}
+    rig.script("claude/m1", over, over, {"fixture": "claude_ok.jsonl"})
+    res = rig.runner(engines(*TWO)).run("do the task")
+    assert res.status == "ok" and len(rig.launches("claude/m1")) == 3 and not rig.launches("codex/m2")
+    assert rig.sleeps == [2, 4]
+
+
+def test_retry_exhausted_then_failover(rig):
+    rig.script("claude/m1", {"fixture": "claude_overloaded.jsonl", "exit": 1})
+    rig.script("codex/m2", {"fixture": "codex_ok.jsonl"})
+    res = rig.runner(engines(*TWO), retry_max=2).run("do the task")
+    assert res.status == "ok" and res.engine == "codex/m2/-/none"
+    assert len(rig.launches("claude/m1")) == 3 and rig.sleeps == [2, 4]
+    assert any("switching to codex/m2" in x for x in rig.lines)
+
+
+def test_quota_cooldown_failover_and_return_to_primary_between_jobs(rig):
+    rig.script("claude/m1", {"fixture": "claude_quota.jsonl", "exit": 1}, {"fixture": "claude_ok.jsonl"})
+    rig.script("codex/m2", {"fixture": "codex_ok.jsonl"})
+    (rig.seat / "handover.md").write_text("HANDOVER-NOTE")
+    log = rig.seat / "scratch" / "office-bash"
+    log.mkdir(parents=True)
+    (log / "commands.jsonl").write_text("".join(json.dumps({"command": f"cmd-{i}"}) + "\n" for i in range(80)))
+    r = rig.runner(engines(*TWO), context_lines=5)
+    res = r.run("do the task")
+    assert res.status == "ok" and res.engine == "codex/m2/-/none"
+    st = json.loads((rig.seat / STATE_NAME).read_text())["engines"]["claude/m1/-/none"]
+    assert st["cooldown_until"] == RESET and st["last_error"]["class"] == "quota"
+    p = rig.launches("codex/m2")[0]["prompt"]
+    assert p.startswith("Context, not a new instruction.") and "HANDOVER-NOTE" in p
+    assert "cmd-79" in p and "cmd-75" in p and "cmd-74" not in p
+    assert p.rstrip().endswith("do the task")
+    assert sum("switching to codex/m2" in x for x in rig.lines) == 1
+    # Still cooling: the next job starts on the second engine, primary untouched.
+    assert r.run("next job here").engine == "codex/m2/-/none"
+    assert len(rig.launches("claude/m1")) == 1
+    # Cooldown over: back to the primary, between jobs only.
+    rig.clock.t = RESET + 1
+    assert r.run("third job here").engine == "claude/m1/-/none"
+    assert len(rig.launches("claude/m1")) == 2
+    assert rig.launches("claude/m1")[1]["prompt"] == "third job here"
+
+
+def test_quota_without_reset_uses_default_cooldown(rig):
+    rig.script("codex/m2", {"fixture": "codex_quota.jsonl", "exit": 1})
+    rig.script("claude/m1", {"fixture": "claude_ok.jsonl"})
+    res = rig.runner(engines("codex/m2", "claude/m1"), quota_cooldown_s=600).run("do the task")
+    assert res.status == "ok"
+    st = json.loads((rig.seat / STATE_NAME).read_text())["engines"]["codex/m2/-/none"]
+    assert st["cooldown_until"] == rig.clock.t + 600
+
+
+def test_auth_fails_over_and_notifies_sponsor(rig):
+    rig.script("claude/m1", {"fixture": "claude_auth.jsonl", "exit": 1})
+    rig.script("codex/m2", {"fixture": "codex_ok.jsonl"})
+    res = rig.runner(engines(*TWO)).run("do the task")
+    assert res.status == "ok" and res.engine == "codex/m2/-/none"
+    assert any(x.startswith("[researcher] sponsor:") and "claude/m1" in x for x in rig.lines)
+    assert len(rig.launches("claude/m1")) == 1
+
+
+def test_config_stops_without_failover(rig):
+    rig.script("claude/m1", {"stderr": "error: unknown option '--bogus'\n", "exit": 1})
+    rig.script("codex/m2", {"fixture": "codex_ok.jsonl"})
+    res = rig.runner(engines(*TWO)).run("do the task")
+    assert (res.status, res.exit_code) == ("config", EXIT_CONFIG)
+    assert not rig.launches("codex/m2") and any("no failover" in x for x in rig.lines)
+
+
+def test_launcher_refusal_is_config(rig):
+    rig.script("claude/m1", {"fixture": "claude_ok.jsonl"})
+    res = rig.runner(engines(*TWO)).run("-x starts with a dash")          # office-launch exits 2
+    assert res.status == "config" and not rig.launches()
+
+
+def test_missing_launcher_is_config(rig):
+    res = Runner(engines(*TWO), rig.seat, env=rig.env, launcher=[str(rig.tmp / "nope")], announce=rig.lines.append,
+                 sleep=rig.sleeps.append).run("do the task")
+    assert res.status == "config" and res.exit_code == EXIT_CONFIG and len(res.attempts) == 1
+
+
+def test_task_reports_without_failover(rig):
+    rig.script("claude/m1", {"fixture": "claude_task.jsonl", "exit": 1})
+    rig.script("codex/m2", {"fixture": "codex_ok.jsonl"})
+    res = rig.runner(engines(*TWO)).run("do the task")
+    assert (res.status, res.exit_code) == ("task", EXIT_TASK) and not rig.launches("codex/m2")
+
+
+def test_all_engines_exhausted_ends(rig):
+    rig.script("claude/m1", {"fixture": "claude_quota.jsonl", "exit": 1})
+    rig.script("codex/m2", {"fixture": "codex_auth.jsonl", "exit": 1})
+    r = rig.runner(engines(*TWO))
+    res = r.run("do the task")
+    assert (res.status, res.exit_code) == ("exhausted", EXIT_EXHAUSTED)
+    assert len(rig.launches()) == 2 and [a.cls for a in res.attempts] == ["quota", "auth"]
+    assert "every engine failed" in rig.lines[-1]
+    res = r.run("do the task")                                             # never spins: nothing launched
+    assert res.status == "exhausted" and len(rig.launches()) == 2 and res.attempts == []
+
+
+def test_no_double_launch(rig):
+    rig.script("claude/m1", {"fixture": "claude_ok.jsonl"})
+    with open(rig.seat / LOCK_NAME, "a+") as f:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        res = rig.runner(engines(*TWO)).run("do the task")
+    assert (res.status, res.exit_code) == ("busy", EXIT_BUSY) and not rig.launches()
+    assert rig.runner(engines(*TWO)).run("do the task").status == "ok"
+
+
+def test_concurrent_jobs_only_one_runs(rig):
+    rig.script("claude/m1", {"fixture": "claude_init.jsonl", "hang": True})
+    r1 = rig.runner(engines("claude/m1"), liveness_s=1.5, kill_grace_s=1)
+    out = {}
+    t = threading.Thread(target=lambda: out.setdefault("a", r1.run("first job here")), daemon=True)
+    t.start()
+    for _ in range(100):
+        if rig.launches():
+            break
+        time.sleep(0.05)
+    assert rig.runner(engines("claude/m1")).run("second job here").status == "busy"
+    t.join(30)
+    assert not t.is_alive()
+    assert all(l["prompt"] != "second job here" for l in rig.launches())
+
+
+def _gone(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().split(")")[1].split()[0] == "Z"
+    except OSError:
+        return True
+
+
+def _wait_gone(rig):
+    pids = [int(p.read_text()) for p in rig.fake.glob("grandchild-*.pid")]
+    assert pids
+    for pid in pids:
+        for _ in range(50):
+            if _gone(pid):
+                break
+            time.sleep(0.05)
+        assert _gone(pid), f"grandchild {pid} survived the process-group kill"
+
+
+@pytest.mark.parametrize("first,second", [("claude/m1", "codex/m2"), ("codex/m2", "claude/m1")])
+def test_liveness_kills_group_retries_once_then_fails_over(rig, first, second):
+    h1, h2 = first.split("/")[0], second.split("/")[0]
+    rig.script(first, {"fixture": f"{h1}_started.jsonl" if h1 == "codex" else "claude_init.jsonl", "hang": True})
+    rig.script(second, {"fixture": f"{h2}_ok.jsonl"})
+    r = rig.runner(engines(first, second), liveness_s=0.5, kill_grace_s=1)
+    out = {}
+    t0 = time.monotonic()
+    t = threading.Thread(target=lambda: out.setdefault("res", r.run("do the task")), daemon=True)
+    t.start()
+    t.join(30)
+    assert not t.is_alive(), "runner hung"
+    assert time.monotonic() - t0 < 20
+    res = out["res"]
+    assert [a.cls for a in res.attempts] == ["hung", "hung", "ok"] and res.engine == f"{second}/-/none"
+    assert len(rig.launches(first)) == 2
+    _wait_gone(rig)
+
+
+def test_exited_harness_with_child_holding_stdout_does_not_hang(rig):
+    rig.script("claude/m1", {"fixture": "claude_ok.jsonl", "linger": True})
+    r = rig.runner(engines(*TWO), liveness_s=20)
+    out = {}
+    t0 = time.monotonic()
+    t = threading.Thread(target=lambda: out.setdefault("res", r.run("do the task")), daemon=True)
+    t.start()
+    t.join(30)
+    assert not t.is_alive(), "runner hung"
+    assert time.monotonic() - t0 < 10 and out["res"].status == "ok"
+    _wait_gone(rig)
+
+
+def test_cli_announces_via_office(rig, monkeypatch, capsys):
+    rec = rig.tmp / "office-calls.jsonl"
+    office = rig.tmp / "bin" / "office"
+    office.write_text("#!/usr/bin/env python3\nimport json, sys\n"
+                      f"open({str(rec)!r}, 'a').write(json.dumps(sys.argv[1:]) + '\\n')\n")
+    office.chmod(0o755)
+    rig.script("claude/m1", {"fixture": "claude_quota.jsonl", "exit": 1})
+    cfg = rig.tmp / "engines.toml"
+    cfg.write_text('[[engines]]\nharness = "claude"\nmodel = "m1"\nauth = "none"\n')
+    for k, v in rig.env.items():
+        monkeypatch.setenv(k, v)
+    rc = main(["run", "do the task", "--config", str(cfg), "--seat-dir", str(rig.seat), "--announce-tool",
+               "chat_post", "--announce-args", '{"channel": "#lab"}'])
+    assert rc == EXIT_EXHAUSTED
+    assert json.loads(capsys.readouterr().out)["status"] == "exhausted"
+    for _ in range(100):
+        if rec.exists() and rec.read_text().strip():
+            break
+        time.sleep(0.05)
+    call = json.loads(rec.read_text().splitlines()[-1])
+    assert call[:3] == ["call", "chat_post", "--args"]
+    args = json.loads(call[3])
+    assert args["channel"] == "#lab" and "every engine failed" in args["text"]
+
+
+# --- invariants ------------------------------------------------------------------------------------------
+
+def test_same_env_for_every_engine_nothing_added(rig):
+    base = dict(rig.env, OFFICE_EFFORT="stale", OFFICE_EVENTS="x")
+    c = from_dict({"engines": [{"harness": "claude", "model": "a", "auth": "sub:claude-x"},
+                               {"harness": "codex", "model": "b", "auth": "key:openai", "effort": "low"},
+                               {"harness": "opencode", "model": "c", "auth": "none"}]})
+    r = Runner(c, rig.seat, env=base)
+    allowed = {"OFFICE_ENGINE", "OFFICE_MODEL", "OFFICE_EFFORT", "OFFICE_EVENTS"}
+    for e in c.engines:
+        env = r.engine_env(e)
+        changed = {k for k in set(env) | set(base) if env.get(k) != base.get(k)}
+        assert changed <= allowed, changed
+        assert {k: v for k, v in env.items() if k not in allowed} == {k: v for k, v in base.items() if k not in allowed}
+    assert "OFFICE_EFFORT" not in r.engine_env(c.engines[0])
+    assert r.engine_env(c.engines[1])["OFFICE_EFFORT"] == "low"
+
+
+def test_corrupt_state_fails_closed(rig):
+    rig.script("claude/m1", {"fixture": "claude_ok.jsonl"})
+    (rig.seat / STATE_NAME).write_text("{not json")
+    res = rig.runner(engines(*TWO)).run("do the task")
+    assert res.status == "config" and not rig.launches()
+    (rig.seat / STATE_NAME).write_text(json.dumps({"version": 1, "engines": {"claude/m1/-/none":
+                                                                            {"cooldown_until": "soon"}}}))
+    assert rig.runner(engines(*TWO)).run("do the task").status == "config" and not rig.launches()
+
+
+def test_state_written_atomically(rig):
+    rig.script("claude/m1", {"fixture": "claude_quota.jsonl", "exit": 1})
+    rig.script("codex/m2", {"fixture": "codex_ok.jsonl"})
+    rig.runner(engines(*TWO)).run("do the task")
+    json.loads((rig.seat / STATE_NAME).read_text())
+    assert not [p for p in rig.seat.iterdir() if p.name.startswith(f".{STATE_NAME}.")]
+
+
+def test_events_flag_in_launcher(rig):
+    import subprocess
+    env = dict(rig.env, OFFICE_ENGINE="claude", OFFICE_MODEL="m")
+
+    def argv(**extra):
+        return subprocess.run(["sh", str(LAUNCH), "argv"], env={**env, **extra}, capture_output=True, text=True,
+                              timeout=30, stdin=subprocess.DEVNULL)
+    plain = json.loads(argv().stdout)
+    assert "--output-format" not in plain and "--verbose" not in plain
+    a = json.loads(argv(OFFICE_EVENTS="json").stdout)
+    assert a[a.index("--output-format") + 1] == "stream-json" and "--verbose" in a
+    c = json.loads(argv(OFFICE_EVENTS="json", OFFICE_ENGINE="codex").stdout)
+    assert c[:3] == ["codex", "exec", "--json"]
+    assert "--json" not in json.loads(argv(OFFICE_ENGINE="codex").stdout)
+    p = argv(OFFICE_EVENTS="yes")
+    assert p.returncode == 2 and p.stdout == ""
+
+
+def test_cli_check_and_config_inside_seat_refused(rig, capsys):
+    cfg = rig.tmp / "engines.toml"
+    cfg.write_text('[[engines]]\nharness = "codex"\nmodel = "m"\nauth = "sub:codex-a"\n')
+    assert main(["check", "--config", str(cfg), "--seat-dir", str(rig.seat)]) == EXIT_OK
+    inside = rig.seat / "engines.toml"
+    inside.write_text(cfg.read_text())
+    assert main(["check", "--config", str(inside), "--seat-dir", str(rig.seat)]) == EXIT_CONFIG
+    bad = rig.tmp / "bad.toml"
+    bad.write_text('[[engines]]\nharness = "opencode"\nmodel = "m"\nauth = "sub:claude-a"\n')
+    assert main(["check", "--config", str(bad), "--seat-dir", str(rig.seat)]) == EXIT_CONFIG
+    capsys.readouterr()
+
+
+# --- review regressions -----------------------------------------------------------------------------------
+
+def test_check2_no_account_rotation_within_a_vendor():
+    with pytest.raises(ConfigError, match="rotates accounts"):
+        from_dict({"engines": [{"harness": "codex", "model": "a", "auth": "sub:codex-a"},
+                               {"harness": "claude", "model": "b", "auth": "sub:claude-x"},
+                               {"harness": "codex", "model": "a", "auth": "sub:codex-b"}]})
+    from_dict({"engines": [{"harness": "codex", "model": "a", "auth": "sub:codex-a"},      # same login, two models
+                           {"harness": "codex", "model": "b", "auth": "sub:codex-a"},
+                           {"harness": "codex", "model": "c", "auth": "key:openai"}]})
+
+
+def test_hang_after_result_is_ok_not_a_rerun(rig):
+    rig.script("claude/m1", {"fixture": "claude_ok.jsonl", "hang": True})
+    rig.script("codex/m2", {"fixture": "codex_ok.jsonl"})
+    r = rig.runner(engines(*TWO), liveness_s=1, kill_grace_s=1)
+    out = {}
+    t = threading.Thread(target=lambda: out.setdefault("res", r.run("do the task")), daemon=True)
+    t.start()
+    t.join(30)
+    assert not t.is_alive(), "runner hung"
+    assert out["res"].status == "ok" and out["res"].engine == "claude/m1/-/none"
+    assert len(rig.launches()) == 1
+    _wait_gone(rig)
+
+
+def test_nul_in_seat_handover_does_not_crash_failover(rig):
+    (rig.seat / "handover.md").write_bytes(b"step 1 done\x00step 2 next\n")
+    rig.script("claude/m1", {"fixture": "claude_quota.jsonl", "exit": 1})
+    rig.script("codex/m2", {"fixture": "codex_ok.jsonl"})
+    res = rig.runner(engines(*TWO)).run("do the task")
+    assert res.status == "ok" and res.engine == "codex/m2/-/none"
+    assert "step 1 donestep 2 next" in rig.launches("codex/m2")[0]["prompt"]
+
+
+def test_nul_in_prompt_is_config_not_a_crash(rig):
+    res = rig.runner(engines(*TWO)).run("do the\x00 task")
+    assert res.status == "config" and not rig.launches()
+
+
+def test_credentials_in_error_text_are_redacted(rig):
+    key = "sk-ant-api03-SENTINEL0123456789abcdefSENTINEL"
+    rig.script("claude/m1", {"fixture": "empty.jsonl", "exit": 1,
+                             "stderr": f"Error: invalid x-api-key {key} (401)\n"})
+    rig.script("codex/m2", {"fixture": "codex_ok.jsonl"})
+    res = rig.runner(engines(*TWO)).run("do the task")
+    assert res.status == "ok" and res.attempts[0].cls == "auth"
+    assert "SENTINEL" not in (rig.seat / STATE_NAME).read_text()
+    assert not any("SENTINEL" in x for x in rig.lines) and "SENTINEL" not in json.dumps(res.as_dict())
+    assert any("[redacted]" in x for x in rig.lines)
+    assert "SENTINEL" not in C.redact("Authorization: Bearer abcdefghijklmnopSENTINELxyz")

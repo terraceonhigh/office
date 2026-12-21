@@ -1,0 +1,4 @@
+{"type":"thread.started","thread_id":"THREAD"}
+{"type":"turn.started"}
+{"type":"error","message":"Reconnecting... 1/5 (stream disconnected before completion: 503 Service Unavailable)"}
+{"type":"turn.failed","error":{"message":"stream disconnected before completion: 503 Service Unavailable"}}
