@@ -1,7 +1,7 @@
 #!/bin/sh
 # office-launch: start one seat's harness with built-in tools off and only the Office MCP.
 # SPEC.md sections 5 and 6, invariant 10. Usage: office-launch argv | run PROMPT | idle
-# Env: OFFICE_ENGINE (claude|codex|opencode), OFFICE_MODEL, OFFICE_SEAT_ROOT; optional OFFICE_EFFORT, and
+# Env: OFFICE_ENGINE (claude|codex|opencode|agy), OFFICE_MODEL, OFFICE_SEAT_ROOT; optional OFFICE_EFFORT, and
 # OFFICE_EVENTS=json (set by runner/): claude --output-format stream-json --verbose, codex exec --json.
 # Any bad input: message on stderr, nothing on stdout, exit 2 (fail closed).
 set -u
@@ -58,6 +58,9 @@ is_uuid() {
 case $fork in ''|1) ;; *) die "OFFICE_FORK must be empty or 1" ;; esac
 if [ -z "$resume" ] && { [ -n "$resume_at" ] || [ -n "$fork" ]; }; then
     die "OFFICE_RESUME_AT and OFFICE_FORK need OFFICE_RESUME"
+fi
+if [ "$engine" = agy ] && { [ -z "$login" ] || case $login in agy*) false ;; *) true ;; esac; }; then
+    die "engine agy needs OFFICE_AUTH=sub:agy<name> (it runs only on its own Google login)"
 fi
 if [ -n "$resume" ] && [ "$engine" != claude ]; then
     die "OFFICE_RESUME is only supported for claude (other harnesses restart from handover.md)"
@@ -165,8 +168,54 @@ opencode)
     # --standalone: a private server that ends with this process, not opencode's shared background service.
     set -- opencode run --standalone -m "$model"
     ;;
+agy)
+    # Google's Antigravity CLI, unmodified, headless (-p), embedded language server (--no-server: no shared daemon
+    # that would outlive the runner). Its config is HOME-relative: $HOME/.gemini/config/mcp_config.json (MCP servers)
+    # and $HOME/.gemini/antigravity-cli/settings.json (permissions); the login token is written next to the latter.
+    # HOME is the seat's login dir. That dir is seat-writable territory, so the two config files are a jail set up
+    # by root (office-seat-login agy ...): root-owned, read-only, in root-owned sticky directories the seat cannot
+    # rename or replace. The launcher refuses to start unless the jail is intact and both files say exactly what
+    # it expects: the Office MCP server as the only MCP server, and a permission allow-list of mcp(office/*) only.
+    # In headless mode agy refuses any tool call that is not allowed (observed with 1.6.1: a refused command ends the
+    # turn). That is a harness-side setting, like claude's --tools "": agy's native tools would run as the same
+    # `seat` user in the same container as office.bash, so they get no further than office.bash does, but they are
+    # not gate-audited. [A] whether every native tool honours the permission list (see launchers/README.md).
+    home=$root/home/$login
+    python3 -c '
+import json, os, stat, sys
+home, root = sys.argv[1], sys.argv[2]
+want_mcp = {"mcpServers": {"office": {"command": "python3", "args": ["-m", "office_bash.server", "--seat-root", root],
+                                      "disabled": False}}}
+want_set = {"permissions": {"allow": ["mcp(office/*)"],
+                            "deny": ["command(*)", "read_file(*)", "write_file(*)", "read_url(*)"]}}
+def owned_safe(path, is_dir):
+    st = os.lstat(path)
+    if st.st_uid != 0 or (stat.S_ISDIR(st.st_mode) != is_dir) or stat.S_ISLNK(st.st_mode):
+        return False
+    if is_dir:
+        return not (st.st_mode & 0o022) or bool(st.st_mode & stat.S_ISVTX)
+    return not (st.st_mode & 0o222)
+for d in (home, home + "/.gemini", home + "/.gemini/config", home + "/.gemini/antigravity-cli"):
+    if not owned_safe(d, True):
+        sys.exit(3)
+for f, want in ((home + "/.gemini/config/mcp_config.json", want_mcp),
+                (home + "/.gemini/antigravity-cli/settings.json", want_set)):
+    if not owned_safe(f, False):
+        sys.exit(3)
+    with open(f, "rb") as fh:
+        if json.load(fh) != want:
+            sys.exit(3)
+' "$home" "$root" </dev/null >/dev/null 2>&1 \
+        || die "agy jail in $home is missing or altered (run office-seat-login $root agy $login as root); refusing"
+    HOME=$home; export HOME
+    set -- agy --no-server --disable-slash-commands --model "$model" --print-timeout 0s \
+        --settings '{"permissions":{"allow":["mcp(office/*)"],"deny":["command(*)","read_file(*)","write_file(*)","read_url(*)"]}}'
+    if [ -n "$events" ]; then set -- "$@" --output-format stream-json; else set -- "$@" --output-format text; fi
+    [ -z "$effort" ] || set -- "$@" --effort "$effort"
+    set -- "$@" -p
+    ;;
 *)
-    die "unknown OFFICE_ENGINE '$engine' (claude|codex|opencode)"
+    die "unknown OFFICE_ENGINE '$engine' (claude|codex|opencode|agy)"
     ;;
 esac
 

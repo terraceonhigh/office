@@ -1,21 +1,52 @@
 #!/bin/sh
-# office-seat-login <seat-root> <claude|codex> <name>
+# office-seat-login <seat-root> <claude|codex|agy> <name>
 # Logs one seat into its own vendor account (e.g. a Team seat), kept in <seat-root>/home/<name>.
 # Runs the vendor's own, unmodified login; Office never sees or stores the credential.
 # Reference it from the seat's engine array as auth = "sub:<name>". One sub per vendor per seat.
 set -eu
 die() { printf 'office-seat-login: %s\n' "$*" >&2; exit 2; }
-[ $# -eq 3 ] || die "usage: office-seat-login <seat-root> <claude|codex> <name>"
+[ $# -eq 3 ] || die "usage: office-seat-login <seat-root> <claude|codex|agy> <name>"
 root=$1 vendor=$2 name=$3
 case $root in /*) ;; *) die "seat root must be absolute" ;; esac
 [ -d "$root" ] || die "no such seat root: $root"
 case $name in ''|.*|*[!A-Za-z0-9._-]*) die "name must be [A-Za-z0-9._-] and not start with '.'" ;; esac
 dir=$root/home/$name
+if [ "$vendor" = agy ]; then
+    # Run as root (podman exec, no --user): builds the jail office-launch checks, then logs in as the seat user
+    # (uid 1000 in the image; OFFICE_SEAT_UID to override) with `agy login --no-browser` (prints a URL; paste
+    # the code it gives back). The login token lands in the sticky antigravity-cli dir, owned by the seat.
+    case $name in agy*) ;; *) die "an agy login name must start with agy (sub:agy*)" ;; esac
+    [ "$(id -u)" = 0 ] || die "agy: run as root (it creates root-owned config the seat cannot change)"
+    uid=${OFFICE_SEAT_UID:-1000}
+    umask 022
+    for d in "$dir" "$dir/.gemini" "$dir/.gemini/antigravity-cli"; do
+        mkdir -p "$d" && chown 0:0 "$d" && chmod 1777 "$d"
+    done
+    mkdir -p "$dir/.gemini/config" && chown 0:0 "$dir/.gemini/config" && chmod 0755 "$dir/.gemini/config"
+    python3 -c '
+import json, os, sys
+home, root = sys.argv[1], sys.argv[2]
+def put(path, obj):
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(obj, f, indent=1)
+    os.chmod(tmp, 0o444)
+    os.replace(tmp, path)
+put(home + "/.gemini/config/mcp_config.json",
+    {"mcpServers": {"office": {"command": "python3", "args": ["-m", "office_bash.server", "--seat-root", root],
+                               "disabled": False}}})
+put(home + "/.gemini/antigravity-cli/settings.json",
+    {"permissions": {"allow": ["mcp(office/*)"],
+                     "deny": ["command(*)", "read_file(*)", "write_file(*)", "read_url(*)"]}})
+' "$dir" "$root" || die "could not write the agy jail"
+    exec setpriv --reuid="$uid" --regid="$uid" --clear-groups --inh-caps=-all \
+        env HOME="$dir" agy login --no-browser
+fi
 mkdir -p "$dir" && chmod 700 "$dir"
 case $vendor in
 claude) CLAUDE_CONFIG_DIR=$dir; export CLAUDE_CONFIG_DIR
         claude auth login && claude auth status ;;
 codex)  CODEX_HOME=$dir; export CODEX_HOME
         codex login && codex login status ;;
-*) die "vendor must be claude or codex (other providers use keys: auth = \"key:<name>\")" ;;
+*) die "vendor must be claude, codex or agy (other providers use keys: auth = \"key:<name>\")" ;;
 esac

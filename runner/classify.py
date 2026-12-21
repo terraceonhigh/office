@@ -15,6 +15,11 @@ Event shapes ([A] = not observed live; see tests/fixtures/runner/README.md):
   the rollout shape in ~/.codex/sessions; whether exec --json carries it, and where, is [A], so both the top level
   and payload.* are matched.
 - opencode: no event schema is assumed [A]; exit code only.
+- agy -p --output-format stream-json (Antigravity CLI 1.6.1, observed 21 Dec 2026): one JSON object per line keyed by
+  "event": init{conversation_id, init{model, tools, permission_mode}}, step_update{...}, and last
+  result{status "SUCCESS"|"ERROR", response, error, finished_reason, usage}. Observed: SUCCESS; ERROR with
+  error "invalid model selection ..." (exit 1); "Error: not signed in; run 'agy login'" on stderr (exit 1). Quota,
+  auth-expiry, transient and refusal shapes are [A] (matched on result.error text).
 
 Classes: ok, retry, quota, auth, config, task (hung and timeout are decided by the runner's clocks, not here).
 A "soft" quota row is the proactive threshold: the job may still finish ok; the engine cools afterwards.
@@ -46,6 +51,8 @@ def R(pattern: str) -> re.Pattern:
 
 
 USAGE = R(r"usage limit|limit reached|hit your (usage )?limit|quota exceeded|usage_limit_exceeded")
+AGY_QUOTA = R(r"quota|resource.?exhausted|rate.?limit|\b429\b|limit reached|out of credits")       # [A]
+AGY_CONFIG = R(r"invalid model selection|unknown flag|flag provided but not defined")
 AUTHN = R(r"invalid api key|invalid x-api-key|/login|not logged in|log ?in again|oauth|unauthori[sz]ed"
           r"|authentication|\b401\b|token (has )?expired|refresh token")
 TRANSIENT = R(r"overloaded|\b5\d\d\b|internal server error|service unavailable|bad gateway|timed? ?out"
@@ -54,7 +61,7 @@ TRANSIENT = R(r"overloaded|\b5\d\d\b|internal server error|service unavailable|b
 # log about the tools they call). Only unambiguous login phrases count anywhere; the broad AUTHN words (401, oauth,
 # authentication...) count only on a line shaped like the harness's own error output ("Error: ...", "ERROR ...",
 # "fatal: ...") [A: no harness stderr was recorded live; the shape follows the config-error lines BADFLAGS matches].
-AUTHN_STRONG = R(r"invalid api key|invalid x-api-key|not logged in|please run /login")
+AUTHN_STRONG = R(r"invalid api key|invalid x-api-key|not logged in|please run /login|not signed in; run 'agy login'")
 HARNESS_ERROR_LINE = (r"^\s*(?:\S*\d\d:\d\d:\d\d\S*\s+)?"          # optional log timestamp (codex tracing) [A]
                       r"(?:error|fatal)\b\s*[:\[]?\s")
 AUTHN_ON_ERROR_LINE = R(HARNESS_ERROR_LINE + r".*(?:" + AUTHN.pattern + r")")
@@ -87,6 +94,8 @@ EVENT_RULES = [
     # turn.failed only: a non-final `error` with similar text may be recovered from, and a false refusal is a hard
     # stop with no failover.
     ("codex", {"type": "turn.failed", "error.message": REFUSAL_TEXT}, REFUSAL, {}),
+    ("agy", {"event": "result", "result.error": REFUSAL_TEXT}, REFUSAL, {}),                     # [A]
+    ("agy", {"event": "result", "result.finished_reason": R(r"safety|refus|blocklist|prohibited")}, REFUSAL, {}),  # [A]
     # --- claude stream-json -----------------------------------------------------------------------------
     ("claude", {"type": "result", "subtype": "success", "is_error": False}, OK, {}),
     ("claude", {"type": "rate_limit_event", "rate_limit_info.status": "rejected"}, QUOTA,
@@ -102,6 +111,13 @@ EVENT_RULES = [
     ("claude", {"type": "result", "is_error": True, "result": TRANSIENT}, RETRY, {}),
     ("claude", {"type": "result", "subtype": R(r"^error")}, TASK, {}),
     ("claude", {"type": "result", "is_error": True}, TASK, {}),
+    # --- agy -p --output-format stream-json ------------------------------------------------------------------
+    ("agy", {"event": "result", "result.status": "SUCCESS"}, OK, {}),
+    ("agy", {"event": "result", "result.error": AGY_CONFIG}, CONFIG, {}),
+    ("agy", {"event": "result", "result.error": AGY_QUOTA}, QUOTA, {}),                          # [A]
+    ("agy", {"event": "result", "result.error": AUTHN}, AUTH, {}),                               # [A]
+    ("agy", {"event": "result", "result.error": TRANSIENT}, RETRY, {}),                          # [A]
+    ("agy", {"event": "result"}, TASK, {}),
     # --- codex exec --json --------------------------------------------------------------------------------
     ("codex", {"type": "turn.completed"}, OK, {}),
     *[("codex", {"type": t, p: rx}, cls, {})
@@ -122,7 +138,9 @@ STDERR_RULES = [
 
 # Events that end a turn. A transient signal (retry) seen before the last of these was recovered from: the harness
 # carried on and the turn ended some other way, so it must not outrank that final outcome.
-FINAL_EVENTS = {"claude": frozenset({"result"}), "codex": frozenset({"turn.completed", "turn.failed"})}
+FINAL_EVENTS = {"claude": frozenset({"result"}), "codex": frozenset({"turn.completed", "turn.failed"}),
+                "agy": frozenset({"result"})}
+EVENT_KEY = {"agy": "event"}          # the key that names an event's type (default "type")
 
 EXIT_RULES = [
     ("*", {"exit": 126}, CONFIG, {}),                # launcher/harness not executable
@@ -200,7 +218,7 @@ def classify_event(harness: str, event: dict, quota_used_pct: float) -> Signal |
     if not isinstance(event, dict):
         return None
     s = _first(EVENT_RULES, harness, event, quota_used_pct)
-    if s is not None and event.get("type") in FINAL_EVENTS.get(harness, ()):
+    if s is not None and event.get(EVENT_KEY.get(harness, "type")) in FINAL_EVENTS.get(harness, ()):
         s = dataclasses.replace(s, final=True)
     return s
 

@@ -743,6 +743,30 @@ never rotating accounts of one vendor.
 - Office never proxies subscription traffic and never switches a seat between accounts of the
   same vendor to dodge limits.
 
+**agy (Google's Antigravity CLI).** `harness = "agy"` with `auth = "sub:agy<name>"`, and nothing else: agy runs only
+on its own Google login, so a Google subscription is used by Google's own, unmodified client and never by another
+harness. Log in with `podman exec seat-X office-seat-login /seat agy agy-seat` (as root: it builds the jail below, then
+runs `agy login --no-browser` as `seat`; paste back the code the URL gives). office-launch runs
+`agy --no-server --disable-slash-commands --model M --print-timeout 0s --settings ... --output-format stream-json -p`
+with `HOME=/seat/home/<name>`.
+- **The jail.** agy reads its MCP servers from `$HOME/.gemini/config/mcp_config.json` and its permissions from
+  `$HOME/.gemini/antigravity-cli/settings.json`, inside a folder the seat can write. So both files are root-owned and
+  read-only, in root-owned sticky directories the seat cannot rename or replace; they name the Office MCP server as the
+  only server and allow only `mcp(office/*)` (built-ins denied: `command`, `read_file`, `write_file`, `read_url`). The
+  launcher refuses to start unless both files are intact and exactly as expected. The same permissions also go in
+  `--settings`.
+- **What that buys, honestly.** In headless mode agy refuses a tool call that is not allowed (observed with 1.6.1:
+  the refusal ends the turn). That is a harness setting, like claude's `--tools ""`, not a wall. [A]: that every native
+  tool honours it, and that agy reads no other config the seat could plant (a sticky folder still lets the seat create
+  new files there, and agy may read project files in its working directory). If it leaks, agy is a "trusted seat with
+  native tools": its native actions run as the same `seat` user in the same container as office.bash (same mounts,
+  egress allow-list, capabilities), so they reach nothing office.bash can't, but they are **not gate-audited**.
+  Server-side tools (web search on Google's side) are outside the egress allow-list entirely. Gateway tools stay the
+  only route to anything that spends or leaves the container.
+- Events: `--output-format stream-json` lines keyed by `event` (`init`, `step_update`, `result{status, error}`);
+  classifier rules in `runner/classify.py` (SUCCESS and an invalid-model ERROR observed; quota, auth-expiry and refusal
+  shapes [A]). Egress needs Google's model and login hosts (observed: `daily-cloudcode-pa.googleapis.com`).
+
 ## Tickets
 
 `tickets/` (stdlib) is a webhook receiver that turns labelled tickets into runner jobs. It routes by attribute, never

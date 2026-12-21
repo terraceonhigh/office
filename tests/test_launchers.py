@@ -328,3 +328,18 @@ def test_codex_inside_the_seat_folder_is_refused(tmp_path):
     (out / "codex").symlink_to(b / "codex")
     p, _ = _codex_run(tmp_path, out, root=str(root))
     assert p.returncode == 2 and p.stdout == ""
+
+
+# --- agy (Antigravity CLI), 21 Dec 2026 -------------------------------------------------------------------------
+
+@pytest.mark.parametrize("auth", ["", "none", "key:g", "sub:google", "sub:codex-x"])
+def test_agy_needs_its_own_sub_login(auth):
+    p = _launch(["argv"], _env("agy", OFFICE_AUTH=auth))
+    assert p.returncode == 2 and p.stdout == "" and "agy" in p.stderr
+
+
+def test_agy_refuses_without_an_intact_jail(tmp_path):
+    root = tmp_path / "seat"
+    (root / "home" / "agy-seat" / ".gemini" / "config").mkdir(parents=True)
+    p = _launch(["argv"], _env("agy", OFFICE_AUTH="sub:agy-seat", OFFICE_SEAT_ROOT=str(root)))
+    assert p.returncode == 2 and p.stdout == "" and "jail" in p.stderr

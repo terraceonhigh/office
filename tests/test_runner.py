@@ -1087,3 +1087,42 @@ def test_restart_prompt_keeps_the_tail_of_a_long_handover(rig):
     eng = engines("codex/m2").engines[0]
     p = rig.runner(engines(*TWO)).context_prompt("the task", eng, "x")
     assert "NEWEST-LINE" in p and len(p) < 100_000
+
+
+# --- agy (Antigravity CLI) harness, 21 Dec 2026 -----------------------------------------------------------------
+
+@pytest.mark.parametrize("harness,auth", [("agy", "none"), ("agy", "key:google"), ("agy", "sub:google"),
+                                          ("codex", "sub:agy-seat"), ("claude", "sub:agy-seat"),
+                                          ("opencode", "sub:agy-seat")])
+def test_agy_runs_only_on_its_own_login(harness, auth):
+    with pytest.raises(ConfigError):
+        from_dict({"engines": [{"harness": harness, "model": "m", "auth": auth}]})
+
+
+def test_agy_sub_allowed():
+    from_dict({"engines": [{"harness": "agy", "model": "gemini-4-neon-high", "auth": "sub:agy-seat"}]})
+
+
+AGY_OK = {"event": "result", "result": {"conversation_id": "c", "status": "SUCCESS", "response": "ok\n"}}
+AGY_BAD_MODEL = {"event": "result", "result": {"conversation_id": "", "status": "ERROR", "response": "",
+                                               "error": "invalid model selection (--model \"x\"): model x is not "
+                                                        "recognized", "finished_reason": "error"}}
+
+
+@pytest.mark.parametrize("ev,want", [
+    (AGY_OK, C.OK),                                                    # observed with agy 1.6.1
+    (AGY_BAD_MODEL, C.CONFIG),                                         # observed
+    ({"event": "result", "result": {"status": "ERROR", "error": "RESOURCE_EXHAUSTED: quota"}}, C.QUOTA),   # [A]
+    ({"event": "result", "result": {"status": "ERROR", "error": "something else"}}, C.TASK),
+    ({"event": "step_update", "step_update": {"state": "DONE"}}, None),
+])
+def test_agy_event_rules(ev, want):
+    s = C.classify_event("agy", ev, 0.9)
+    assert (s.cls if s else None) == want
+    if want is not None:
+        assert s.final
+
+
+def test_agy_not_signed_in_is_auth():
+    s = C.decide("agy", [], 1, "Error: not signed in; run 'agy login' to sign in\n", 0.9)
+    assert s.cls == C.AUTH

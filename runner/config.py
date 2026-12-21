@@ -2,7 +2,7 @@
 
     requires = ["zdr"]                 # optional seat-level required labels
     [[engines]]
-    harness = "codex"                  # codex | claude | opencode
+    harness = "codex"                  # codex | claude | opencode | agy
     model = "gpt-6-sol"
     effort = "low"                     # optional
     auth = "sub:codex-main"            # sub:<login-dir-name> | key:<key-name> | none
@@ -13,7 +13,8 @@ Load-time checks, fail closed (the config does not load, ConfigError):
   schema   unknown keys, wrong types, empty engine list, duplicate engines;
   (1)      every engine carries every label in `requires`;
   (2)      a `sub:` auth uses its vendor's own harness: sub:codex* only with codex, sub:claude* only with
-           claude; opencode never takes a sub; at most one sub login per vendor (DESIGN 9: Office never
+           claude, sub:agy* only with agy (Google's Antigravity CLI, which runs on nothing but its own login, so an
+           agy engine must be sub:agy*); opencode never takes a sub; at most one sub login per vendor (DESIGN 9: Office never
            rotates accounts of one vendor; the same login with several models is fine).
 The runner has no compliance logic beyond this: it walks the array in order.
 """
@@ -24,8 +25,8 @@ import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
-HARNESSES = ("claude", "codex", "opencode")
-SUB_HARNESS = {"codex": "codex", "claude": "claude"}       # sub:<name>: name prefix -> the only harness allowed
+HARNESSES = ("claude", "codex", "opencode", "agy")
+SUB_HARNESS = {"codex": "codex", "claude": "claude", "agy": "agy"}       # sub:<name>: name prefix -> the only harness allowed
 _NAME = r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}"
 _AUTH = re.compile(rf"^(?:(?P<kind>sub|key):(?P<name>{_NAME})|none)$")
 _LABEL = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
@@ -89,7 +90,10 @@ def _engine(i: int, d) -> Engine:
         vendor = next((v for v in SUB_HARNESS if m["name"].startswith(v)), None)
         if vendor is None or SUB_HARNESS[vendor] != harness:
             raise ConfigError(f"{where}: auth {auth!r} is a subscription login; it may only run in its vendor's "
-                              f"own harness (sub:codex* with codex, sub:claude* with claude; opencode never)")
+                              f"own harness (sub:codex* with codex, sub:claude* with claude, sub:agy* with agy; "
+                              f"opencode never)")
+    if harness == "agy" and not (m["kind"] == "sub" and m["name"].startswith("agy")):
+        raise ConfigError(f"{where}: harness agy runs only on its own Google login: auth must be sub:agy*")
     window = d.get("context_window")
     if window is not None and (isinstance(window, bool) or not isinstance(window, int)
                                or not WINDOW_MIN <= window <= WINDOW_MAX):

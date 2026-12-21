@@ -1169,6 +1169,11 @@ authenticate the seat.
 
 ## 11. Open risks
 
+- agy harness (21 Dec 2026): its tool lock-down is agy's own permission list (allow `mcp(office/*)` only), set by
+  root-owned read-only config the launcher verifies, plus `--settings`. Whether every native tool honours it, and
+  whether agy reads other seat-plantable config, is [A]. If it leaks, native actions are bounded by the container
+  walls but are not gate-audited; agy's server-side tools are outside the egress allow-list. agy's quota, auth-expiry
+  and refusal event shapes are [A].
 - (Resolved 21 Dec 2026, live on agentgateway v1.8.1: the `mcp_error` passthrough, which works only with code
   `UNKNOWN`, and the multiplexed-name prefix form. See section 0.1.)
 - an upstream tool server that returns a JSON-RPC error with `data.status == "pending"` makes `office call --wait`
