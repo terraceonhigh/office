@@ -64,6 +64,13 @@ def _check(config, policies, problems: list[str]) -> None:
     for seat, pol in policies.items():
         if pol.seat != seat:
             problems.append(f"policy for {seat!r} names seat {pol.seat!r}")
+    if not isinstance(config, dict):
+        problems.append("config: not an object")
+        return
+    # binds/routes, backends and services could carry a second path to the tool servers with its own (or no)
+    # policies, which this check does not read: v1 uses the `mcp` block only, so anything else is refused.
+    for k in sorted(set(config) - {"config", "mcp"}):
+        problems.append(f"top-level key {k!r} is not allowed (v1 routes everything through the checked `mcp` block)")
     mcp = _get(config, "mcp")
     if not isinstance(mcp, dict):
         problems.append("mcp: missing")

@@ -59,6 +59,10 @@ def test_check_flags_a_forbidden_tool_added_to_rules():
     lambda c: c["mcp"]["policies"]["mcpGuardrails"]["processors"].append(
         {"kind": "expression", "methods": {"tools/call": "request"}, "transform": "mcp.params"}),
     lambda c: c["mcp"]["policies"].pop("jwtAuth"),
+    lambda c: c["mcp"]["policies"]["jwtAuth"].update(mode="optional"),
+    lambda c: c["mcp"]["policies"]["mcpGuardrails"]["processors"][0]["metadata"].update(subject="request.headers['x-subject']"),
+    lambda c: c.update(binds=[{"listeners": [{"routes": [{"backends": [{"mcp": {"targets": []}}]}]}]}]),
+    lambda c: c["mcp"]["targets"].append({"name": "my_tools", "mcp": {"host": "http://127.0.0.1:7199/mcp"}}),
 ])
 def test_check_rejects_unsafe_gateway_configs(breakage):
     from deploy.check_config import check
