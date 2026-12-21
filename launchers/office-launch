@@ -109,7 +109,47 @@ claude)
 codex)
     args_json=$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1:], separators=(",", ":")))' \
         -m office_bash.server --seat-root "$root" </dev/null) || die "python3 failed"
-    set -- codex exec
+    # The npm entry point (bin/codex.js) spawns the native binary on a Node without process.execve (v20), so the
+    # runner's PR_SET_PDEATHSIG would reach only Node. When `codex` on PATH is that wrapper, exec the native binary
+    # it would have run instead: the platform package's vendor/<triple>/bin/codex (@openai/codex 0.179.0 layout),
+    # or the package's own vendor/ (older layout). Otherwise run `codex` as found. A codex that resolves inside the
+    # seat folder is refused: the seat can write there.
+    codex_found=$(python3 -c '
+import os, shutil, stat, sys
+root = os.path.realpath(sys.argv[1])
+inside = lambda p: p == root or p.startswith(root.rstrip("/") + "/")
+w = shutil.which("codex")
+if not w:
+    sys.exit(0)
+real = os.path.realpath(w)
+if inside(real):
+    print("seat"); sys.exit(0)
+if not (sys.platform.startswith("linux") and os.path.basename(real) == "codex.js"
+        and os.path.basename(os.path.dirname(real)) == "bin"):
+    sys.exit(0)
+pkg = os.path.dirname(os.path.dirname(real))
+triple, plat = {"x86_64": ("x86_64-unknown-linux-musl", "codex-linux-x64"),
+                "aarch64": ("aarch64-unknown-linux-musl", "codex-linux-arm64")}.get(os.uname().machine, (None, None))
+if triple is None:
+    sys.exit(0)
+for c in (os.path.join(pkg, "node_modules", "@openai", plat, "vendor", triple, "bin", "codex"),
+          os.path.join(os.path.dirname(pkg), plat, "vendor", triple, "bin", "codex"),
+          os.path.join(pkg, "vendor", triple, "bin", "codex")):
+    rc = os.path.realpath(c)
+    try:
+        st = os.stat(rc)
+    except OSError:
+        continue
+    if stat.S_ISREG(st.st_mode) and os.access(rc, os.X_OK) and not inside(rc) and "\n" not in rc + pkg:
+        print("native"); print(rc); print(pkg); break
+' "$root" </dev/null) || die "python3 failed"
+    codex_bin=codex codex_pkg=
+    case $codex_found in
+    seat) die "codex on PATH resolves inside the seat folder $root; refusing" ;;
+    native*) codex_bin=$(printf '%s\n' "$codex_found" | sed -n 2p)
+             codex_pkg=$(printf '%s\n' "$codex_found" | sed -n 3p) ;;
+    esac
+    set -- "$codex_bin" exec
     [ -z "$events" ] || set -- "$@" --json
     set -- "$@" -m "$model" -s read-only \
         -c 'mcp_servers.office.command="python3"' \
@@ -140,6 +180,12 @@ fi
 case $engine in
 codex)
     CODEX_HOME=$root/home/${login:-.codex}; export CODEX_HOME
+    if [ -n "$codex_pkg" ]; then
+        # What bin/codex.js sets before it hands over to the native binary.
+        unset CODEX_MANAGED_BY_BUN CODEX_MANAGED_BY_PNPM CODEX_MANAGED_BY_VITE_PLUS
+        CODEX_MANAGED_PACKAGE_ROOT=$codex_pkg; CODEX_MANAGED_BY_NPM=1
+        export CODEX_MANAGED_PACKAGE_ROOT CODEX_MANAGED_BY_NPM
+    fi
     # -c only overrides keys; it cannot remove an [mcp_servers.X] table the seat planted in its
     # (seat-writable) config.toml. Refuse to start if any exists (invariant 10). Fail closed on parse errors.
     python3 -c '

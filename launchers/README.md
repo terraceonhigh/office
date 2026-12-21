@@ -65,6 +65,14 @@ Never `bypassPermissions` or `--dangerously-skip-permissions`. `OFFICE_EFFORT` i
 `mcp_servers` (the deploy step owns that file). No `--dangerously-bypass-approvals-and-sandbox`,
 `workspace-write` or `danger-full-access`.
 
+**Native binary.** If `codex` on PATH is npm's `bin/codex.js`, the launcher runs the native binary that wrapper
+would run (`@openai/codex-<platform>/vendor/<triple>/bin/codex`, beside the package or inside its `node_modules`,
+or the older `@openai/codex/vendor/<triple>/bin/codex`), and sets `CODEX_MANAGED_PACKAGE_ROOT` and
+`CODEX_MANAGED_BY_NPM=1` as the wrapper does. On Node 20 the wrapper spawns the native binary instead of `execve`ing
+it, so the runner's `PR_SET_PDEATHSIG` would reach only Node; checked with 0.179.0 (README "When the runner itself
+is stopped"). No native binary found: the wrapper runs as before. A `codex` that resolves (through links) inside
+the seat folder is refused, since the seat can write there.
+
 ## opencode (verified live with opencode 2.6.6, 21 Dec 2026: `tests/test_live_opencode.py`)
 
 `opencode run --standalone -m M PROMPT`, with this environment set by `run`:

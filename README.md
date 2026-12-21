@@ -200,9 +200,12 @@ does not reach it. Two things keep it from outliving the runner and overlapping 
   `prctl` in the child before `exec`; elsewhere a no-op), so the kernel kills it when the runner dies. This covers
   the process `office-launch` `exec`s. claude's entry point here is a native binary, so that is the CLI itself.
   codex's npm entry point (`bin/codex.js`) `execve`s its native binary only on a Node with `process.execve`; on
-  older Node (v20 here) it *spawns* it, so PDEATHSIG kills only the Node wrapper and the native codex survives a
-  SIGKILLed runner. Use a Node with `process.execve` in the seat image, or point the launcher at the native binary
-  [A: neither done yet]. The harness's children (the office.bash MCP server and a
+  older Node (v20 here) it *spawns* it, and the native codex survives a SIGKILLed runner (seen with 0.179.0). So
+  `office-launch` resolves `codex` on PATH and, when it is that wrapper, execs the native binary itself (the
+  platform package's `vendor/<triple>/bin/codex`, or the older in-package `vendor/`), with the two variables the
+  wrapper would set. Checked with @openai/codex 0.179.0 in a network namespace with no route out: with the launcher
+  the native codex died with a SIGKILLed parent; started through the wrapper it outlived it. If no native binary
+  is found, the wrapper runs as before (and the gap is back). The harness's children (the office.bash MCP server and a
   command it is running) are not signalled directly. They lose their stdio, and the MCP server exits on EOF, but a
   command already running may finish on its own, bounded by its `timeout_s` only if the server is still there [A].
   PDEATHSIG follows the launching *thread*: call `Runner.run` from a thread that outlives the job (the CLI does).

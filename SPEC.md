@@ -617,7 +617,8 @@ claude -p --model $OFFICE_MODEL --tools "" --strict-mcp-config
 - `dontAsk` with the allow-list means no in-harness prompts and nothing else runs.
 - `claude-office.json` = `{"mcpServers": {"office": {"command": "python3", "args": ["-m", "office_bash.server", "--seat-root", "/seat"]}}}`.
 
-**codex** (verified on 0.172.0 per V1-SCOPE):
+**codex** (verified on 0.172.0 per V1-SCOPE; argv[0] is the native binary behind npm's `bin/codex.js` when it can
+be found, checked with 0.179.0, else `codex`; a `codex` that resolves inside the seat folder is refused):
 
 ```
 codex exec -m $OFFICE_MODEL -s read-only
@@ -811,8 +812,9 @@ authenticate the seat.
 - the grpcio dependency;
 - runner: `auth` does nothing at runtime; opencode may still use an OAuth in its own auth store;
 - runner: a SIGKILLed runner takes the harness with it (`PR_SET_PDEATHSIG`, Linux only), but only the process
-  office-launch execs: npm codex on a Node without `process.execve` (v20) spawns its native binary, which survives;
-  nor the harness's own children: an office.bash command already running when the runner dies can outlast it, and the next job;
+  office-launch execs. For npm codex that is now the native binary (office-launch resolves it behind
+  `bin/codex.js`; the wrapper is used only when no native binary is found, and then the gap is back). The harness's
+  own children are not covered: an office.bash command already running when the runner dies can outlast it, and the next job;
 - runner: the harness-error-line shape that gates broad stderr auth words is assumed [A]; a harness that prints a
   login failure on stderr in another shape, with no event, is classed task (stop and report), not auth;
 - runner: by default `runner-state.json`, `.runner.lock` and `runner-forks.json` are in the seat folder, so the seat

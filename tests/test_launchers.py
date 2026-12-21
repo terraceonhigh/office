@@ -3,6 +3,7 @@ SPEC section 6, invariant 10. Uses `office-launch argv` (prints the argv as JSON
 import json
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -11,8 +12,12 @@ ROOT = Path(__file__).resolve().parent.parent
 LAUNCH = ROOT / "launchers" / "office-launch"
 
 
+# A fixed PATH, so a codex/claude/opencode installed on this machine (e.g. /usr/local/bin) never changes the argv.
+HERMETIC_PATH = "/usr/bin:/bin"
+
+
 def argv(engine, **extra):
-    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "OFFICE_ENGINE": engine, "OFFICE_MODEL": "test-model",
+    env = {"PATH": HERMETIC_PATH, "OFFICE_ENGINE": engine, "OFFICE_MODEL": "test-model",
            "OFFICE_SEAT": "researcher", "OFFICE_SEAT_ROOT": "/seat", **extra}
     p = subprocess.run(["sh", str(LAUNCH), "argv"], env=env, capture_output=True, text=True, timeout=30,
                        stdin=subprocess.DEVNULL)
@@ -98,7 +103,7 @@ def test_bad_env_fails_closed(env):
 # --- adversarial-review regressions -------------------------------------------------------------
 
 def _env(engine, **extra):
-    return {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "OFFICE_ENGINE": engine, "OFFICE_MODEL": "test-model",
+    return {"PATH": HERMETIC_PATH, "OFFICE_ENGINE": engine, "OFFICE_MODEL": "test-model",
             "OFFICE_SEAT": "researcher", "OFFICE_SEAT_ROOT": "/seat", **extra}
 
 
@@ -235,4 +240,91 @@ def test_non_sub_auth_keeps_default_login(stubs, auth):
 @pytest.mark.parametrize("auth", ["sub:", "sub:../x", "sub:.codex", "sub:a/b", "sub:a b", "bogus"])
 def test_bad_auth_fails_closed(stubs, auth):
     p, _ = _run("claude", stubs, OFFICE_AUTH=auth)
+    assert p.returncode == 2 and p.stdout == ""
+
+
+# --- codex: exec the native binary behind the npm wrapper (PDEATHSIG reaches it) ----------------------------------
+
+NATIVE_STUB = """#!/usr/bin/env python3
+import json, os, sys
+json.dump({"argv0": sys.argv[0], "argv": sys.argv[1:], "stdin": sys.stdin.read(),
+           "CODEX_MANAGED_PACKAGE_ROOT": os.environ.get("CODEX_MANAGED_PACKAGE_ROOT"),
+           "CODEX_MANAGED_BY_NPM": os.environ.get("CODEX_MANAGED_BY_NPM"),
+           "CODEX_MANAGED_BY_BUN": os.environ.get("CODEX_MANAGED_BY_BUN"),
+           "CODEX_HOME": os.environ.get("CODEX_HOME")}, sys.stdout)
+"""
+
+
+def _triple():
+    return {"x86_64": ("x86_64-unknown-linux-musl", "codex-linux-x64"),
+            "aarch64": ("aarch64-unknown-linux-musl", "codex-linux-arm64")}.get(os.uname().machine)
+
+
+def _npm_tree(tmp_path, layout):
+    """A fake `npm install -g @openai/codex` prefix: bin/codex -> lib/node_modules/@openai/codex/bin/codex.js."""
+    triple, plat = _triple()
+    nm = tmp_path / "prefix" / "lib" / "node_modules" / "@openai"
+    pkg = nm / "codex"
+    (pkg / "bin").mkdir(parents=True)
+    wrapper = pkg / "bin" / "codex.js"
+    wrapper.write_text(NATIVE_STUB.replace('"argv0"', '"wrapper": True, "argv0"'))
+    wrapper.chmod(0o755)
+    native = None
+    if layout == "platform-package":        # @openai/codex 0.179.0
+        native = nm / plat / "vendor" / triple / "bin" / "codex"
+    elif layout == "vendor":                # older releases
+        native = pkg / "vendor" / triple / "bin" / "codex"
+    if native is not None:
+        native.parent.mkdir(parents=True)
+        native.write_text(NATIVE_STUB)
+        native.chmod(0o755)
+    b = tmp_path / "prefix" / "bin"
+    b.mkdir()
+    (b / "codex").symlink_to(os.path.relpath(wrapper, b))
+    return b, pkg, native
+
+
+def _codex_run(tmp_path, pathdir, root="/seat", **extra):
+    env = _env("codex", OFFICE_SEAT_ROOT=root, HOME=str(tmp_path), **extra)
+    env["PATH"] = f"{pathdir}:{env['PATH']}"
+    return _launch(["run", "do the task"], env), env
+
+
+@pytest.mark.skipif(not (sys.platform.startswith("linux") and _triple()), reason="linux x86_64/aarch64 only")
+@pytest.mark.parametrize("layout", ["platform-package", "vendor"])
+def test_codex_execs_native_binary_behind_npm_wrapper(tmp_path, layout):
+    b, pkg, native = _npm_tree(tmp_path, layout)
+    p, env = _codex_run(tmp_path, b, CODEX_MANAGED_BY_BUN="1")
+    assert p.returncode == 0, p.stderr
+    out = json.loads(p.stdout)
+    assert "wrapper" not in out and out["argv0"] == str(native.resolve())
+    assert out["argv"][:1] == ["exec"] and out["argv"][-1] == "do the task" and out["stdin"] == ""
+    assert out["CODEX_MANAGED_PACKAGE_ROOT"] == str(pkg.resolve()) and out["CODEX_MANAGED_BY_NPM"] == "1"
+    assert out["CODEX_MANAGED_BY_BUN"] is None
+    want = json.loads(_launch(["argv"], env).stdout)
+    assert want[0] == str(native.resolve()) and want[1:] == out["argv"][:-1]
+
+
+def test_codex_falls_back_to_the_wrapper_when_no_native_binary(tmp_path):
+    b, pkg, _ = _npm_tree(tmp_path, "none")
+    p, env = _codex_run(tmp_path, b)
+    assert p.returncode == 0, p.stderr
+    out = json.loads(p.stdout)
+    assert out.get("wrapper") is True and out["CODEX_MANAGED_PACKAGE_ROOT"] is None
+    assert json.loads(_launch(["argv"], env).stdout)[0] == "codex"
+
+
+def test_codex_inside_the_seat_folder_is_refused(tmp_path):
+    root = tmp_path / "seat"
+    b = root / "home" / "bin"
+    b.mkdir(parents=True)
+    (b / "codex").write_text(NATIVE_STUB)
+    (b / "codex").chmod(0o755)
+    p, _ = _codex_run(tmp_path, b, root=str(root))
+    assert p.returncode == 2 and p.stdout == "" and "inside the seat folder" in p.stderr
+    # a link from outside that points into the seat folder counts as inside, too
+    out = tmp_path / "outside"
+    out.mkdir()
+    (out / "codex").symlink_to(b / "codex")
+    p, _ = _codex_run(tmp_path, out, root=str(root))
     assert p.returncode == 2 and p.stdout == ""
