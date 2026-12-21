@@ -558,8 +558,8 @@ def clear_request(seat_dir: Path | str) -> None:
 # A cut or compact launches `claude --resume S --fork-session`, which writes a new session. If that launch fails and
 # the runner launches again (retry, hung, reset fallback, failover), the first fork is an orphan nobody will resume.
 # The runner records each fork it sees created by its own fork launch (the id from that launch's system/init) in
-# FORKS_NAME, in the seat folder next to runner-state.json; drops the entry once the launch ends ok (the fork is then
-# the live session and is kept); and deletes the transcript of an unconfirmed fork when a later launch supersedes
+# FORKS_NAME, in the runner's state dir (default: the seat folder) next to runner-state.json; drops the entry once
+# the launch ends ok (the fork is then the live session and is kept); and deletes the transcript of an unconfirmed fork when a later launch supersedes
 # it, or at the next job start if the runner died first. The fork a job ends on is kept as the record of how it ended.
 # The record is seat-writable, so a forged entry can only name a <uuid>.jsonl under the engine's own claude config
 # dir, which the seat can delete itself anyway; the directory comes from the engine config, never from the file.
@@ -568,10 +568,10 @@ FORKS_NAME = "runner-forks.json"
 MAX_FORKS_BYTES = 64 << 10
 
 
-def read_forks(seat_dir: Path | str) -> list[dict]:
+def read_forks(state_dir: Path | str) -> list[dict]:
     """Entries {session_id, engine}; anything malformed is skipped (an unreadable record just means no cleanup)."""
     try:
-        fd = os.open(seat_dir, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0))
+        fd = os.open(state_dir, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0))
     except OSError:
         return []
     try:
@@ -587,11 +587,11 @@ def read_forks(seat_dir: Path | str) -> list[dict]:
             and isinstance(x.get("engine"), str)][:256]
 
 
-def write_forks(seat_dir: Path | str, forks: list[dict]) -> None:
+def write_forks(state_dir: Path | str, forks: list[dict]) -> None:
     """Atomic, through a directory fd, temp file O_EXCL|O_NOFOLLOW (a planted symlink is replaced, never written
     through). Best effort: an error leaves the old record, which only delays cleanup."""
     try:
-        fd = os.open(seat_dir, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0))
+        fd = os.open(state_dir, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0))
     except OSError:
         return
     data = json.dumps({"version": 1, "forks": forks}).encode()

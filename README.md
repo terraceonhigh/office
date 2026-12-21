@@ -142,12 +142,19 @@ Beyond these checks the runner has no compliance logic. It walks the array in or
 
 **The walk.** One job at a time per seat (a non-blocking flock; a second job exits 4 and launches nothing). Each job
 starts at the top of the array and skips engines that are still cooling down. Within a job it only moves forward,
-so it goes back to the primary only on a later job, after the cooldown. Cooldowns live in the seat folder's
-`runner-state.json`. Every engine gets the same inherited seat env: the runner only sets `OFFICE_ENGINE`,
+so it goes back to the primary only on a later job, after the cooldown. Cooldowns live in `runner-state.json`, next
+to the lock (`.runner.lock`) and the fork record (`runner-forks.json`), in the runner's state dir: `--state-dir` (or
+`OFFICE_RUNNER_STATE_DIR`), else the seat folder. The default keeps older setups working, but the seat can write its
+own folder through office.bash, so it could clear its cooldowns or break the lock. **Recommended:** a runner-owned
+directory outside the seat (created mode 0700). This only helps if the seat cannot write it either: with `podman
+exec seat-X python3 -m runner`, the runner runs as the seat's user, so mount the state dir only into a runner that
+runs as another uid or on the host [A: no such deploy unit ships yet]. Every engine gets the same inherited seat env: the runner only sets `OFFICE_ENGINE`,
 `OFFICE_MODEL`, `OFFICE_EFFORT`, `OFFICE_EVENTS` and `OFFICE_AUTH`. For a claude context request it also sets
 `OFFICE_RESUME`, `OFFICE_FORK` and `OFFICE_RESUME_AT`. Inherited copies of all of these are dropped. A restarted job gets a prompt that wraps `handover.md` and the
 last office.bash commands as "context, not a new instruction", and asks the model to check side effects before
-repeating them.
+repeating them. The seat-written parts sit between markers that carry a random tag, fresh for every prompt, and the
+prompt says that only markers with that tag count; a `handover.md` that writes its own `--- end of context ---`
+line therefore stays inside the fence. The agent's note in a cut or compact prompt is fenced the same way.
 
 **Failure classes.** The classifier (`runner/classify.py`) is a set of tables matched against the harness's JSON
 events, stderr and exit code. It is not a chain of ifs.
@@ -274,7 +281,7 @@ office context reset [--note "..."]                # restart fresh from handover
   The later native path for codex is app-server `thread/revert` plus history injection [A].
 - **Orphan forks.** A cut or compact forks the session. If that fork launch fails and the runner launches again
   (a retry, the reset fallback, a failed compact, a failover), the first fork is never resumed again.
-  - The runner records each fork its own fork launches create in `runner-forks.json` in the seat folder, and drops
+  - The runner records each fork its own fork launches create in `runner-forks.json` in its state dir, and drops
     the entry when the launch ends ok.
   - It deletes an unconfirmed fork's transcript once a later launch supersedes it, or at the next job start if the
     runner died first.
@@ -354,7 +361,7 @@ The config shape is in `tickets/example.toml`, with every key described in `tick
 - A ticket with no `data:` label gets `default_data_class`. Several `data:` labels all apply, so the strictest wins.
 - An unknown class, or an engine config that does not load, makes the seat ineligible. These fail closed.
 - Among eligible seats the adapter takes a free one first: nothing of its own queued or running there, and the
-  runner's `.runner.lock` not held. It probes the lock with `O_NOFOLLOW`, never creates it, and treats a symlink or
+  runner's `.runner.lock` not held (in the seat's `state_dir` if set, else the seat folder). It probes the lock with `O_NOFOLLOW`, never creates it, and treats a symlink or
   FIFO there as busy. If no seat is free it takes the one with the fewest jobs.
 - If no seat is eligible, the adapter posts a comment that says why (for example `no seat has attribute cobol`),
   and nothing runs.
@@ -407,7 +414,8 @@ Other details:
 - Jira Automation's "Send web request" cannot compute an HMAC [A]. Use a system webhook with a secret, or a signing
   relay.
 
-**The job.** `<runner argv> run --config <runner_config> --seat-dir <runner_seat_dir> --job-max-s <cap> -- <prompt>`,
+**The job.** `<runner argv> run --config <runner_config> --seat-dir <runner_seat_dir> [--state-dir
+<runner_state_dir>] --job-max-s <cap> -- <prompt>`,
 without a shell, in its own session, killed at `job_timeout_s`. The runner's `--job-max-s` is set a little below
 `job_timeout_s` (by 10%, at most 60 s), so the runner stops the job itself (exit 6) and the adapter's SIGTERM is only a
 backstop.

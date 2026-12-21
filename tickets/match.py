@@ -114,7 +114,7 @@ def choose(cfg: Config, r: Routing, load: dict, held=lock_held) -> Choice:
                             f"{', '.join(r.classes)} ({'; '.join(why)})")
     for s in eligible:
         q, running = load.get(s.name, (0, 0))
-        if not q and not running and not held(s.seat_dir):
+        if not q and not running and not held(s.state_dir or s.seat_dir):
             return Choice(s.name)
     best = min(eligible, key=lambda s: sum(load.get(s.name, (0, 0))))
     return Choice(best.name)

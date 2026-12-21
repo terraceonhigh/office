@@ -64,7 +64,9 @@ def runner_argv(seat: Seat, prompt: str, job_max_s: float | None = None) -> list
     if "\x00" in prompt:
         raise ValueError("NUL in prompt")
     cap = ["--job-max-s", repr(float(job_max_s))] if job_max_s else []
-    return [*seat.runner, "run", "--config", seat.runner_config, "--seat-dir", seat.runner_seat_dir, *cap, "--", prompt]
+    state = ["--state-dir", seat.runner_state_dir] if seat.runner_state_dir else []
+    return [*seat.runner, "run", "--config", seat.runner_config, "--seat-dir", seat.runner_seat_dir, *state, *cap,
+            "--", prompt]
 
 
 def runner_job_max_s(timeout_s: float) -> float:

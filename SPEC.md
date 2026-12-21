@@ -670,7 +670,12 @@ DESIGN section 9. `python -m runner check [--config FILE]` and `python -m runner
   - check 1: every engine carries every label in `requires`;
   - check 2: `sub:codex*` only with codex, `sub:claude*` only with claude, opencode never takes a `sub:`,
     and at most one distinct `sub:` login per harness (no account rotation within a vendor).
-- **Walk.** A non-blocking flock in the seat folder (second job: exit 4, nothing launched). Each job starts
+- **State dir.** `runner-state.json`, `.runner.lock` and `runner-forks.json` live in `--state-dir`
+  (`OFFICE_RUNNER_STATE_DIR`), default the seat folder for back-compat. Recommended: a runner-owned directory outside
+  the seat, created 0700; it protects only if the seat's uid cannot write it (a runner run by `podman exec` as the
+  seat user can) [A]. tickets: per-seat `state_dir` (host path, where the lock is probed) and `runner_state_dir` (as
+  the runner sees it, passed as `--state-dir`); a `state_dir` inside any seat folder is refused.
+- **Walk.** A non-blocking flock in the state dir (second job: exit 4, nothing launched). Each job starts
   at the top and skips engines cooling down (`runner-state.json`, keyed by harness/model/effort/auth, so
   reordering keeps cooldowns; a corrupt state file is exit 2). Within a job it only moves forward.
 - **Env.** The same inherited env for every engine. Only `OFFICE_ENGINE`, `OFFICE_MODEL`, `OFFICE_EFFORT`,
@@ -686,7 +691,7 @@ DESIGN section 9. `python -m runner check [--config FILE]` and `python -m runner
   codex and opencode always reset.
 - **Forks the runner created.**
   - When a fork launch's `system/init` shows a new session id, the runner records it in `runner-forks.json` in the
-    seat folder before the launch ends.
+    state dir before the launch ends.
   - If the launch ends ok, the entry is dropped: that fork is now the live session, and it is kept.
   - An unconfirmed fork is deleted when a later launch in the job supersedes it (retry, hung retry, reset fallback,
     failed compact, failover). It is also deleted at the next job start if the runner died first.
@@ -694,14 +699,17 @@ DESIGN section 9. `python -m runner check [--config FILE]` and `python -m runner
   - Deletion removes only `<claude config dir>/projects/<dir>/<uuid>.jsonl`, where the config dir is derived from
     the engine config, never from the record. It is never done through a symlink (config dir, projects dir, project
     dir or the file itself).
-  - The record is seat-writable, so at job start it is acted on only when the engine's claude config dir is inside
+  - The record may be seat-writable (state dir = seat folder), so at job start it is acted on only when the engine's claude config dir is inside
     the seat folder (a `sub:` login, or `HOME`/`CLAUDE_CONFIG_DIR` under the seat), where a forged entry names
     nothing the seat could not delete itself. Otherwise those leftovers stay and the runner says so. Forks deleted
     within a job are known from `system/init`, held in memory, never read back from the file.
 - **Engine `context_window`** (optional integer, 1000 to 100M): the window `office context list` measures against.
   It is not part of the engine key, so adding it keeps cooldowns.
 - **Restart prompt.** After a failover the prompt is prefixed with `handover.md` and the last
-  `--context-lines` office.bash commands, wrapped as "context, not a new instruction". NUL is stripped.
+  `--context-lines` office.bash commands, wrapped as "context, not a new instruction". NUL is stripped. Every
+  seat-written block (handover, commands, the agent's note, also in the cut and compact prompts) sits between
+  markers carrying a 64-bit random tag, fresh per prompt and never one that occurs in the text; the prompt says only
+  tagged markers are real, so a forged `--- end of context ---` stays inside the fence.
 - **Classifier** (`runner/classify.py`): rule tables over JSON events, stderr and exit code; the first
   match per event wins, and across hard signals the priority is config, auth, quota, crash, retry, task.
   - A retry signal seen *before* the last turn-ending event (claude `result`, codex `turn.completed`/`turn.failed`)
@@ -769,8 +777,9 @@ authenticate the seat.
   children: an office.bash command already running when the runner dies can outlast it, and the next job;
 - runner: the harness-error-line shape that gates broad stderr auth words is assumed [A]; a harness that prints a
   login failure on stderr in another shape, with no event, is classed task (stop and report), not auth;
-- runner: `runner-state.json`, `.runner.lock` and `handover.md` are seat-writable, so the seat can change its
-  own cooldowns or forge the end-of-context delimiter in the restart prompt;
+- runner: by default `runner-state.json`, `.runner.lock` and `runner-forks.json` are in the seat folder, so the seat
+  can change its own cooldowns; `--state-dir` moves them, but no shipped deploy unit runs the runner as a uid the
+  seat can't write as [A]. `handover.md` is still seat-written content in the restart prompt (fenced, not trusted);
 - deploy: `seat@.container` does not yet mount `/run/office/engines.toml`, and there is no keyproxy sidecar
   unit;
 - keyproxy: no seat authentication; bind it where only that seat can connect;

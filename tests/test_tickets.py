@@ -765,3 +765,36 @@ def test_runner_gets_a_job_cap_below_the_adapter_kill(world, tmp_path):
     cap = float(argv[argv.index("--job-max-s") + 1])
     assert 0 < cap < 30 and argv[-2:] == ["--", "hello there"]
     assert runner_job_max_s(21600) == 21540 and 0 < runner_job_max_s(0.5) < 0.5
+
+
+# --- the runner's state dir outside the seat folder -------------------------------------------------------------
+
+def test_seat_state_dir_is_passed_and_probed(world, tmp_path):
+    raw = dict(world.raw)
+    rs = tmp_path / "runner-state" / "alpha"
+    rs.mkdir(parents=True)
+    raw["seats"] = [dict(raw["seats"][0], state_dir=str(rs), runner_state_dir="/run/office/runner")] + raw["seats"][1:]
+    cfg = TC.from_dict(raw)
+    s = cfg.seat("alpha")
+    argv = runner_argv(s, "do the task")
+    assert argv[argv.index("--state-dir") + 1] == "/run/office/runner" and argv[-2:] == ["--", "do the task"]
+    probed = []
+    r = routing(cfg, ["needs:python", "data:public"])
+    assert choose(cfg, r, {}, held=lambda p: probed.append(p) or False).seat == "alpha"
+    assert probed[0] == str(rs)
+    # runner_state_dir defaults to state_dir; no state dir configured: nothing passed, the seat folder is probed
+    raw["seats"][0] = dict(raw["seats"][0], runner_state_dir=None)
+    raw["seats"][0].pop("runner_state_dir")
+    s = TC.from_dict(raw).seat("alpha")
+    assert runner_argv(s, "do the task")[runner_argv(s, "do the task").index("--state-dir") + 1] == str(rs)
+    assert "--state-dir" not in runner_argv(TC.from_dict(world.raw).seat("alpha"), "do the task")
+
+
+def test_seat_state_dir_refused_inside_a_seat_folder(world):
+    raw = world.raw
+    for bad in (dict(raw["seats"][0], state_dir=str(world.seats / "alpha" / "runner")),
+                dict(raw["seats"][0], state_dir=str(world.seats / "beta")),
+                dict(raw["seats"][0], runner_state_dir="/run/office/runner"),       # without state_dir
+                dict(raw["seats"][0], state_dir="relative/dir")):
+        with pytest.raises(TC.ConfigError):
+            TC.from_dict(dict(raw, seats=[bad] + raw["seats"][1:]))

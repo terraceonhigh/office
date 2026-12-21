@@ -50,6 +50,9 @@
     runner = ["podman", "exec", "seat-researcher", "python3", "-m", "runner"]   # required: argv, no shell
     # runner_config = "/run/office/engines.toml"         # the paths as the runner sees them (default: as above)
     # runner_seat_dir = "/seat"
+    # state_dir = "/srv/office/runner/researcher"        # the runner's state dir (host path; .runner.lock is probed
+    # runner_state_dir = "/run/office/runner"            # here instead), and as the runner sees it (--state-dir;
+    #                                                    # default: state_dir). Unset: the seat folder (back-compat)
     # env = { OFFICE_SEAT = "researcher" }               # extra env (podman exec does not pass env through [A])
 """
 from __future__ import annotations
@@ -79,7 +82,8 @@ VALUE = re.compile(r"^[^\x00-\x1f\x7f]{1,128}$")
 TOP = {"listen", "secret_file", "state_dir", "max_body_bytes", "request_timeout_s", "job_timeout_s",
        "max_busy_retries", "default_data_class", "trigger_label", "allow_unattributed", "labels", "dispatchers",
        "data_classes", "gateway", "tools", "seats"}
-SEAT_KEYS = {"name", "attrs", "engines", "seat_dir", "jwt_file", "runner", "runner_config", "runner_seat_dir", "env"}
+SEAT_KEYS = {"name", "attrs", "engines", "seat_dir", "jwt_file", "runner", "runner_config", "runner_seat_dir", "env",
+             "state_dir", "runner_state_dir"}
 SECRET_MIN, SECRET_MAX = 16, 4096
 
 
@@ -98,6 +102,8 @@ class Seat:
     runner_config: str
     runner_seat_dir: str
     env: tuple = ()
+    state_dir: str = ""              # runner state dir, host path ("" = the seat folder): the lock is probed here
+    runner_state_dir: str = ""       # the same dir as the runner sees it: passed as --state-dir ("" = not passed)
 
 
 @dataclass(frozen=True)
@@ -189,9 +195,14 @@ def _seat(i: int, d) -> Seat:
     if not isinstance(env, dict) or not all(isinstance(k, str) and ENV_NAME.match(k) and isinstance(v, str)
                                             and "\x00" not in v and len(v) <= 4096 for k, v in env.items()):
         raise ConfigError(f"{where}.env: must be a table of NAME = \"string\"")
+    state_dir = _abs(d, "state_dir", where, False)
+    runner_state_dir = _abs(d, "runner_state_dir", where, False)
+    if runner_state_dir and not state_dir:
+        raise ConfigError(f"{where}.runner_state_dir: needs state_dir too (the host path where the lock is probed)")
     return Seat(name, attrs, engines, seat_dir, jwt, runner,
                 _abs(d, "runner_config", where, False) or engines,
-                _abs(d, "runner_seat_dir", where, False) or seat_dir, tuple(sorted(env.items())))
+                _abs(d, "runner_seat_dir", where, False) or seat_dir, tuple(sorted(env.items())),
+                state_dir, runner_state_dir or state_dir)
 
 
 def from_dict(d) -> Config:
@@ -310,6 +321,8 @@ def _check_paths(cfg: Config) -> None:
     trusted = [("secret_file", cfg.secret_file), ("state_dir", cfg.state_dir), ("gateway.jwt_file", cfg.adapter_jwt)]
     for s in cfg.seats:
         trusted += [(f"seats.{s.name}.engines", s.engines), (f"seats.{s.name}.jwt_file", s.jwt_file)]
+        if s.state_dir:                  # opted in to a runner-owned state dir: it must really be outside the seats
+            trusted.append((f"seats.{s.name}.state_dir", s.state_dir))
     for what, p in trusted:
         for sd in dirs:
             if _inside(p, sd):
