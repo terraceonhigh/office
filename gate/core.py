@@ -618,7 +618,10 @@ class Gate:
             raise ValueError("the court holds this request: decide it with the bench configured (--bench, --key)")
         bench = self.bench.bench()
         who = bench.get(approver)
-        on_bench = who is not None and _same_id(who.id, (json.loads(case["bench_json"]) or [""])[0]) \
+        cfg = bench.courts.get(court.court_of(dict(case)))
+        single = cfg is not None and cfg["tally"] == "single" and case["stage"] == "trial"
+        # only a single judge may decide through approve/reject; a panel decides by its votes (or a principal acts)
+        on_bench = single and who is not None and _same_id(who.id, (json.loads(case["bench_json"]) or [""])[0]) \
             and case["status"] == "open"
         if who is None or not (who.principal or on_bench):
             raise ValueError("the court holds this request: only its trial judge or a principal can decide it")

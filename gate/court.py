@@ -825,7 +825,7 @@ def decide_panel(conn, now, key, bench: Bench, policies, case) -> dict:
         q = n // 2 + 1
         ruling = tally(vs, n)
     else:
-        q = int(case["quorum"] or cfg["quorum"])
+        q = max(int(case["quorum"] or 0), cfg["quorum"])       # a later config edit can only make it stricter
         ruling = quorum_tally(vs, n, q)
         if ruling is None:
             return case_row(conn, case_id)
@@ -950,13 +950,15 @@ def withdraw(conn, now, key, bench: Bench, policies, case_id, member, reason="")
     """A member of a panel withdraws their own aye before what it granted is used. If the
     ayes then fall short, the grant is withdrawn (lift, leave, precedent) and the case reopens; if they still
     suffice, it is re-decided with the remaining votes."""
+    who = bench.get(member)
+    if who is None:
+        raise ValueError("unknown member")
+    if not who.human:
+        raise ValueError("withdrawal is a host CLI act of a human member")
     sweep(conn, now, bench, policies)
     case = case_row(conn, case_id)
     if case is None:
         raise ValueError("no such case")
-    who = bench.get(member)
-    if who is None:
-        raise ValueError("unknown member")
     cfg = bench.courts.get(court_of(case))
     if cfg is None or (cfg["tally"] == "single" and case["stage"] == "trial"):
         raise ValueError("a single judge's ruling: appeal it instead")

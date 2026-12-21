@@ -562,3 +562,27 @@ def test_autonomous_end_to_end_in_process(make):
     gate.selfservice(j, "rule", {"case_id": d.case_id, "verb": "leave", "reason": "fine"})
     gate.decide(call(target="chat", tool="send_message", arguments={"text": "hi"}, actor="worker"))
     assert store.audit("worker")[-1]["autonomous"] == 1
+
+
+def test_review_fixes(make):
+    """Adversarial review: a panel member can't decide a first-instance panel alone through office-gate approve; the
+    quorum of an open case never drops with a config edit; agents can't withdraw through the host CLI."""
+    b = chain(1)
+    b["identities"] += [{"id": "k2", "kind": "human", "tags": ["justice:c1"]},
+                        {"id": "k3", "kind": "human", "tags": ["justice:c1"]}]
+    b["courts"][0]["panel_size"] = 3
+    gate, store, _, mb = make(b)
+    d = gate.decide(call())
+    member = json.loads(store.rows("cases")[0]["bench_json"])[0]
+    with pytest.raises(ValueError, match="only its trial judge or a principal"):
+        gate.approve(d.approval_id, member)
+    case = store.rows("cases")[0]
+    mb.d["courts"][0]["quorum"] = 1
+    gate.rule(d.case_id, member, "leave")
+    assert gate.case(d.case_id)["status"] == "open"                          # still needs 2 of 3
+    gate.rule(d.case_id, json.loads(case["bench_json"])[1], "leave")
+    assert gate.decide(call()).verdict == "allow"
+    g, _, _, _ = make(_profile(), policy=tomllib.loads(
+        (ROOT / "deploy" / "profiles" / "autonomous-worker.example.toml").read_text()), db="g3.db")
+    with pytest.raises(ValueError, match="human member"):
+        g.withdraw("c-any", "judge-a")
