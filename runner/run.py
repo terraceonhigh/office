@@ -11,13 +11,15 @@ moves forward, so it returns to the primary only between jobs, after its cooldow
     retry   same engine, exponential backoff, at most --retry-max times; then fail over
     quota   engine cools until the reported reset (else --quota-cooldown-s); fail over
     auth    engine cools --auth-cooldown-s; sponsor alert; fail over
+    crash   harness died by a signal (OOM, SIGSEGV, SIGABRT): fail over at once, no cooldown
     config  stop and alert, no failover                                       exit 2
     task    report, no failover                                               exit 1
     hung    no event for --liveness-s: kill the process group, retry once, then fail over
     every engine failed or cooling: stop                                      exit 3
 
-The runner only sets OFFICE_ENGINE, OFFICE_MODEL, OFFICE_EFFORT and OFFICE_EVENTS on the inherited environment:
-the same seat JWT/env goes to every engine and nothing is added. `auth` is a load-time check only.
+The runner only sets OFFICE_ENGINE, OFFICE_MODEL, OFFICE_EFFORT, OFFICE_EVENTS and OFFICE_AUTH on the inherited
+environment: the same seat JWT/env goes to every engine and nothing is added. OFFICE_AUTH=sub:<name> only selects
+which of the seat's own login folders the vendor harness reads (office-launch); it grants nothing.
 Exit codes: 0 ok, 1 task, 2 config (also: bad engine config or state file), 3 exhausted, 4 busy, 64 usage.
 """
 from __future__ import annotations
@@ -306,6 +308,8 @@ class Runner:
                     self.sleep(min(self.backoff_max_s, self.backoff_s * (2 ** retries)))
                     retries += 1
                     continue
+                if sig.cls == C.CRASH:
+                    break                                      # next engine now; no retry, no cooldown
                 if sig.cls == C.HUNG and not hung_retried:
                     hung_retried = 1
                     continue

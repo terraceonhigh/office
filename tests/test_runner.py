@@ -44,6 +44,8 @@ if step.get("hang") or step.get("linger"):
     if step.get("hang"):
         p.wait()
 sys.stderr.write(step.get("stderr", ""))
+if step.get("signal"):
+    sys.stderr.flush(); os.kill(os.getpid(), step["signal"])
 sys.exit(step.get("exit", 0))
 """
 
@@ -194,7 +196,10 @@ CASES = [
     ("codex", {"fixture": "codex_task.jsonl", "exit": 1}, C.TASK),
     ("codex", {"stderr": "error: unexpected argument '--bogus' found\n", "exit": 2}, C.CONFIG),
     ("codex", {"exit": 127}, C.CONFIG),
-    ("codex", {"exit": 1}, C.TASK),                                      # unexplained crash: stop, don't spin
+    ("codex", {"exit": 1}, C.TASK),                                      # unexplained failure: stop, don't spin
+    ("claude", {"signal": 11}, C.CRASH),                                 # SIGSEGV
+    ("codex", {"signal": 9}, C.CRASH),                                   # OOM killer
+    ("claude", {"exit": 137}, C.CRASH),                                  # SIGKILL relayed by a shell
 ]
 
 
@@ -569,3 +574,13 @@ def test_auth_passed_to_launcher_as_identity_only(rig):
     r = Runner(c, rig.seat, env=dict(rig.env, OFFICE_AUTH="sub:stale"))
     assert r.engine_env(c.engines[0])["OFFICE_AUTH"] == "sub:claude-team"
     assert r.engine_env(c.engines[1])["OFFICE_AUTH"] == "key:openrouter"
+
+
+def test_crash_fails_over_without_retry_or_cooldown(rig):
+    rig.script("claude/m1", {"signal": 9})
+    rig.script("codex/m2", {"fixture": "codex_ok.jsonl"})
+    res = rig.runner(engines(*TWO)).run("do the task")
+    assert res.status == "ok" and res.engine.startswith("codex/m2")
+    assert len(rig.launches("claude/m1")) == 1
+    st = json.loads((rig.seat / STATE_NAME).read_text())
+    assert not any(v.get("cooldown_until") for v in st["engines"].values())

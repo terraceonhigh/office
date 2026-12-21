@@ -25,8 +25,10 @@ import datetime as _dt
 import re
 from dataclasses import dataclass
 
-OK, RETRY, QUOTA, AUTH, CONFIG, TASK, HUNG = "ok", "retry", "quota", "auth", "config", "task", "hung"
-PRIORITY = (CONFIG, AUTH, QUOTA, RETRY, TASK)        # when several hard signals fire, the first listed decides
+OK, RETRY, QUOTA, AUTH, CONFIG, TASK, HUNG, CRASH = "ok", "retry", "quota", "auth", "config", "task", "hung", "crash"
+# crash: the harness died by a signal (OOM kill, SIGSEGV, SIGABRT); fail over at once, no cooldown.
+CRASH_EXITS = {128 + 6, 128 + 9, 128 + 11}           # SIGABRT, SIGKILL, SIGSEGV relayed by a shell
+PRIORITY = (CONFIG, AUTH, QUOTA, CRASH, RETRY, TASK)        # when several hard signals fire, the first listed decides
 DEFAULT = TASK                                       # unexplained failure: stop and report; never retry blindly
 
 
@@ -177,6 +179,8 @@ def decide(harness: str, signals: list[Signal], exit_code: int | None, stderr: s
         s = _first(STDERR_RULES, harness, {"stderr": line}, quota_used_pct)
         if s:
             sigs.append(s)
+    if exit_code is not None and (exit_code < 0 or exit_code in CRASH_EXITS):
+        sigs.append(Signal(CRASH, detail=f"harness died by signal (exit {exit_code})"))
     s = _first(EXIT_RULES, harness, {"exit": exit_code}, quota_used_pct)
     if s:
         if s.cls == OK and not any(x.cls != OK for x in sigs):
