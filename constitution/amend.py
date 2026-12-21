@@ -252,7 +252,8 @@ class Constitution:
         a_sov = len({norm_id(a) for a in ayes} & sov)
         q, sq = row["quorum"], row["sovereign_quorum"]
         if len(ayes) >= q and a_sov >= sq:
-            body = {"v": 1, "amendment_id": aid, "kind": row["kind"], "court": row["court"],
+            seq = conn.execute("SELECT COUNT(*) FROM generation_switches").fetchone()[0]
+            body = {"v": 1, "amendment_id": aid, "kind": row["kind"], "court": row["court"], "switches": seq,
                     "from_gen": row["from_gen"], "from_hash": row["from_hash"], "to_gen": row["to_gen"],
                     "to_hash": row["to_hash"], "ayes": ayes, "nays": nays, "quorum": q, "sovereign_ayes": a_sov,
                     "sovereign_quorum": sq, "autonomous": not any(v.get("human") for v in vs if v["side"] == "aye"),
@@ -383,6 +384,8 @@ class Constitution:
         if modes[2] and (statement is None or root_sig is None):
             raise AmendError("break-glass needs both the statement and the root signature")
         how = "amendment" if modes[0] else "genesis" if modes[1] else "break-glass"
+        if self.gens.key is None:
+            raise AmendError("a switch needs the constitution key: run it with office-gen on the registry host")
         now = self._now()
         key = self.gate_key() if how == "amendment" else None
         with self.gens.lock():
@@ -417,6 +420,9 @@ class Constitution:
                         raise AmendError("the ruling was made against another generation in force (stale)")
                     if now >= body["expires_at"]:
                         raise AmendError("the ruling has expired")
+                    if conn.execute("SELECT COUNT(*) FROM generation_switches").fetchone()[0] != body["switches"]:
+                        raise AmendError("the office has switched since this ruling (stale): a ruling is spent by "
+                                         "the first switch after it, even one back to the same generation")
                     if conn.execute("UPDATE amendments SET status='enacted', enacted_at=? WHERE amendment_id=? AND "
                                     "status='granted'", (now, amendment_id)).rowcount != 1:
                         raise AmendError("the ruling has already been used")

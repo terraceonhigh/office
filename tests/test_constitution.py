@@ -575,7 +575,8 @@ def autonomous_doc(ack=True, agents="all"):
     doc["courts"][0]["binding"] = "any"
     doc["constitution"]["agents_may_amend"] = agents
     doc["constitution"]["sovereign"] = {"members": ["judge-a", "judge-b"], "quorum": 1}
-    doc["seats"]["judge-a"] = {"sponsor": "ops@example.org", "tools": []}
+    for x in "abc":                                         # an agent identity's id is its seat
+        doc["seats"][f"judge-{x}"] = {"sponsor": "ops@example.org", "tools": []}
     if ack:
         doc["autonomy_acknowledged"] = AUTONOMY_ACK
         doc["constitution"]["autonomy_acknowledged"] = AUTONOMY_ACK
@@ -784,3 +785,64 @@ def test_cli_check_build_diff_and_vote(tmp_path, capsys):
     out = json.loads(capsys.readouterr().out)
     assert out["current"] == 1 and [h["how"] for h in out["history"]] == ["genesis", "amendment"]
     assert main(base + ["switch", "0"]) == 2                     # neither ruling nor root: refused
+
+
+# ---- the gate's side: agents vote through the office channel, with no constitution key -------------------------- #
+def test_agents_vote_through_the_office_channel(tmp_path):
+    from constitution.amend import Constitution
+    from constitution.gens import Generations
+    from gate.core import Gate
+    from gate.policy import DirPolicySource
+    o = Office(tmp_path, autonomous_doc())
+    o.genesis()
+    d = copy.deepcopy(o.doc)
+    d["seats"]["researcher"]["approval_ttl_s"] = 60
+    g = o.build(d)
+    a = o.c.propose(g.n, "principal")
+    view = Constitution(o.store, Generations(o.gdir, None), lambda: GKEY, clock=o.clock)
+    gate = Gate(DirPolicySource(o.gdir / "current" / "policies"), o.store, clock=o.clock, constitution=view)
+    listed = gate.selfservice("judge-a", "amendments", {})
+    assert listed["ok"] and [x["amendment_id"] for x in listed["result"]] == [a["amendment_id"]]
+    assert gate.selfservice("researcher", "amendments", {})["result"] == []
+    r = gate.selfservice("judge-a", "amend_vote", {"amendment_id": a["amendment_id"], "side": "aye",
+                                                   "to_hash": "0" * 64})
+    assert not r["ok"] and "exact manifest hash" in r["error"]
+    for j in ("judge-a", "judge-b"):
+        r = gate.selfservice(j, "amend_vote", {"amendment_id": a["amendment_id"], "side": "aye",
+                                               "to_hash": a["to_hash"]})
+    assert r == {"ok": True, "result": {"amendment_id": a["amendment_id"], "status": "granted",
+                                        "to_hash": a["to_hash"]}}
+    with pytest.raises(Exception, match="constitution key"):
+        view.switch(g.n, amendment_id=a["amendment_id"])          # the gate's view can never switch
+    with pytest.raises(Exception, match="constitution key"):
+        Generations(o.gdir, None).build(o.src / "office.toml")
+    o.c.switch(g.n, amendment_id=a["amendment_id"])               # the registry, with the key, does
+    plain = Gate(DirPolicySource(o.gdir / "current" / "policies"), o.store)
+    assert "no constitution" in plain.selfservice("judge-a", "amendments", {})["error"]
+
+
+def test_a_spent_ruling_reset_in_the_db_is_still_refused(tmp_path):
+    """Replay after a rollback: the ruling's generation is in force again and a DB writer marks it granted again.
+    The signed body also binds the number of switches so far, so it stays spent."""
+    from constitution.amend import AmendError
+    o = Office(tmp_path)
+    o.genesis()
+    g, a = o.amend(widened(o.doc), ["cfo", "general-counsel"])
+    o.c.switch(g.n, amendment_id=a["amendment_id"])
+    r = o.c.propose(0, "principal")
+    for v in ("cfo", "general-counsel"):
+        r = o.c.vote(r["amendment_id"], v, "aye", r["to_hash"])
+    o.c.switch(0, amendment_id=r["amendment_id"])
+    with o.store.transaction() as conn:
+        conn.execute("UPDATE amendments SET status='granted' WHERE amendment_id=?", (a["amendment_id"],))
+    with pytest.raises(AmendError, match="switched since this ruling"):
+        o.c.switch(g.n, amendment_id=a["amendment_id"])
+    assert o.gens.current() == 0
+
+
+def test_seat_cli_amend_vote_arguments():
+    import argparse
+    from office_bash.cli import COURT_CMDS, court_args
+    assert {"amendments", "amend_vote"} <= set(COURT_CMDS)
+    a = argparse.Namespace(cmd="amend_vote", amendment_id="a-1", side="nay", hash="h" * 64, reason="r")
+    assert court_args(a) == {"amendment_id": "a-1", "side": "nay", "to_hash": "h" * 64, "reason": "r"}

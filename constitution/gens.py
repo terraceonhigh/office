@@ -34,10 +34,10 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from gate.bench import BenchError, read_key
+from gate.bench import Bench, BenchError, read_key
 
 from . import ed25519
-from .model import ModelError, check_constitution, load_toml, render
+from .model import ModelError, bench_dict, check_constitution, load_toml, render
 
 NAME_RE = re.compile(r"(0|[1-9][0-9]{0,8})")
 MANIFEST, MSIG, RSIG, SOURCE, CURRENT, LOCK = "manifest.json", "manifest.sig", "root.sig", "office.toml", "current", \
@@ -109,13 +109,24 @@ class Generation:
 
 class Generations:
     """One generations directory. key: the constitution MAC key; root_pub: the pinned root public key (raw bytes),
-    needed to verify generation 0."""
+    needed to verify generation 0.
 
-    def __init__(self, directory, key: bytes, root_pub: bytes | None = None, *, clock=time.time):
+    key=None is the gate's read-only view (an agent's amendment vote arrives through the gate, which must not hold
+    the constitution key, or a compromised gate could mint generations): structure and file hashes are checked
+    against the manifest, but not its MAC or the root signature. The gate already trusts the files under `current/`
+    on every decision; a vote cast through this view still only yields a ruling bound to both manifest hashes, and
+    the switch, on the host with the key, verifies everything again. build, attach_root and flip need the key."""
+
+    def __init__(self, directory, key: bytes | None, root_pub: bytes | None = None, *, clock=time.time):
         self.dir = Path(directory)
         self.key = key
         self.root_pub = root_pub
         self.clock = clock
+
+    def _need_key(self) -> None:
+        if self.key is None:
+            raise GenError("this needs the constitution key (OFFICE_CONSTITUTION_KEY_FILE): the registry's CLI, "
+                           "not the gate")
 
     # -- layout -------------------------------------------------------------------------------------------------- #
     def _dir_fd(self) -> int:
@@ -250,9 +261,10 @@ class Generations:
         rsig = tree.pop(RSIG, None)
         if mbytes is None or msig is None:
             raise GenError(f"generation {n}: no manifest or no manifest signature")
-        want = hmac.new(self.key, mbytes, hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(want.encode(), msig.strip()):
-            raise GenError(f"generation {n}: manifest signature does not verify (tampered, or another key)")
+        if self.key is not None:
+            want = hmac.new(self.key, mbytes, hashlib.sha256).hexdigest()
+            if not hmac.compare_digest(want.encode(), msig.strip()):
+                raise GenError(f"generation {n}: manifest signature does not verify (tampered, or another key)")
         try:
             m = json.loads(mbytes)
         except ValueError:
@@ -275,7 +287,7 @@ class Generations:
         h = sha256(mbytes)
         if rsig is not None and n != 0:
             raise GenError(f"generation {n}: only generation 0 carries a root signature")
-        if n == 0 and (require_root or rsig is not None):
+        if n == 0 and self.key is not None and (require_root or rsig is not None):
             self._check_genesis(doc, h, rsig)
         return Generation(n, self.dir / str(n), m, h, doc, dict(files))
 
@@ -298,8 +310,6 @@ class Generations:
     def load(self, n: int) -> Generation:
         """verify() plus the constitution check against the generation's own bench."""
         g = self.verify(n)
-        from gate.bench import Bench
-        from .model import bench_dict
         try:
             check_constitution(g.doc.get("constitution"), Bench(bench_dict(g.doc) or {}))
         except (ModelError, BenchError) as e:
@@ -310,6 +320,7 @@ class Generations:
     def build(self, office_toml) -> Generation:
         """Render office.toml into the next generation. Nothing appears until the whole directory is written and
         signed (it is built under a dot-name and renamed into place)."""
+        self._need_key()
         src = Path(office_toml)
         doc, raw = load_toml(src)
         if "constitution" not in doc:
@@ -375,6 +386,7 @@ class Generations:
 
     def attach_root(self, n: int, sig_bytes: bytes) -> Generation:
         """Add the offline root signature to generation 0 (the only write into a built generation)."""
+        self._need_key()
         if n != 0:
             raise GenError("only generation 0 takes a root signature (later switches are amendments or break-glass)")
         if self.root_pub is None:
@@ -405,6 +417,7 @@ class Generations:
     # -- switch -------------------------------------------------------------------------------------------------- #
     def flip(self, n: int) -> None:
         """Point `current` at generation n in one rename. Call under lock(), after verify()."""
+        self._need_key()
         if not NAME_RE.fullmatch(str(n)):
             raise GenError(f"bad generation number {n!r}")
         dfd = self._dir_fd()

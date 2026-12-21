@@ -175,12 +175,15 @@ def check_arguments(rule, arguments: dict) -> str | None:
 # ---- the gate ------------------------------------------------------------------------------------------------------ #
 class Gate:
     def __init__(self, policies, store, *, clock: Callable[[], float] = time.time,
-                 notify: Callable[[dict], None] | None = None, bench=None):
+                 notify: Callable[[dict], None] | None = None, bench=None, constitution=None):
         self.policies = policies
         self.store = store
         self.clock = clock
         self.notify = notify
         self.bench = bench          # gate.bench.FileBench / StaticBench, or None: no warrants, no courts
+        # constitution.amend.Constitution over the gate's read-only view of the generations (no constitution key),
+        # or None: then the office channel's amendment tools are refused. Agents vote on amendments only this way.
+        self.constitution = constitution
 
     # -- decide ------------------------------------------------------------------------------------------------- #
     def decide(self, req: CallRequest) -> Decision:
@@ -788,7 +791,7 @@ class Gate:
             return out
 
     # -- the seat's own channel: target "office", answered by the gate itself, never forwarded ------------------- #
-    SELF_TOOLS = ("warrants", "cases", "petition", "appeal", "docket", "rule")
+    SELF_TOOLS = ("warrants", "cases", "petition", "appeal", "docket", "rule", "amendments", "amend_vote")
 
     def selfservice(self, actor, tool, arguments) -> dict:
         """{ok: true, result} or {ok: false, error}. The actor is the gateway's jwt.sub, never an argument."""
@@ -802,10 +805,21 @@ class Gate:
                 raise ValueError(f"unknown office tool {tool!r}; one of {list(self.SELF_TOOLS)}")
             a = arguments if isinstance(arguments, dict) else {}
             allowed = {"warrants": set(), "cases": set(), "docket": set(), "petition": {"call_id", "text"},
-                       "appeal": {"case_id", "text"}, "rule": {"case_id", "verb", "outcome", "vary", "reason", "request_hash"}}[tool]
+                       "appeal": {"case_id", "text"}, "rule": {"case_id", "verb", "outcome", "vary", "reason", "request_hash"},
+                       "amendments": set(), "amend_vote": {"amendment_id", "side", "to_hash", "reason"}}[tool]
             if set(a) - allowed:
                 raise ValueError(f"unexpected arguments {sorted(set(a) - allowed)}")
-            if tool == "warrants":
+            if tool in ("amendments", "amend_vote"):
+                if self.constitution is None:
+                    raise ValueError("no constitution is configured (OFFICE_GENERATIONS_DIR)")
+                if tool == "amendments":       # open amendments this seat sits on (binding or advisory)
+                    res = [x for x in self.constitution.amendments("open")
+                           if any(_same_id(actor, m) for m in x["members"] + x["advisory"])]
+                else:
+                    res = self.constitution.vote(str(a.get("amendment_id")), actor, a.get("side"), a.get("to_hash"),
+                                                 a.get("reason", ""), via="seat")
+                    res = {k: res[k] for k in ("amendment_id", "status", "to_hash")}
+            elif tool == "warrants":
                 res = [{k: w[k] for k in ("warrant_id", "grantor", "scope", "caps", "not_before", "expires_at",
                                           "revocable", "issued_at", "note", "body_hash")}
                        for w in self.warrants(grantee=actor, live_only=True)]

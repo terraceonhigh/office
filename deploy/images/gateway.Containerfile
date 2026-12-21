@@ -33,6 +33,7 @@ RUN python3 -m venv /opt/office/venv \
 
 COPY gate /opt/office/gate
 COPY keyproxy /opt/office/keyproxy
+COPY constitution /opt/office/constitution
 COPY deploy/__init__.py deploy/check_config.py /opt/office/deploy/
 WORKDIR /opt/office
 # gRPC stubs are generated at build time from the vendored proto (never committed).

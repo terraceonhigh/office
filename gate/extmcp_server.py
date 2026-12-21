@@ -175,6 +175,20 @@ def _check_listen(addr: str) -> str:
     return addr
 
 
+def _constitution(store, key_file, notify):
+    """The office channel's amendment tools (agents' votes), when OFFICE_GENERATIONS_DIR is set: a read-only view of
+    the generations, without the constitution key (the gate never builds or switches a generation)."""
+    gdir = os.environ.get("OFFICE_GENERATIONS_DIR")
+    if not gdir:
+        return None
+    if not key_file:
+        raise SystemExit("OFFICE_GENERATIONS_DIR needs OFFICE_GATE_KEY_FILE (rulings are signed with the gate key)")
+    from constitution.amend import Constitution
+    from constitution.gens import Generations
+    from .bench import read_key
+    return Constitution(store, Generations(gdir, None), lambda: read_key(key_file), notify=notify)
+
+
 def serve(block: bool = True):
     db, pdir = os.environ.get("OFFICE_GATE_DB"), os.environ.get("OFFICE_POLICY_DIR")
     if not db or not pdir:
@@ -185,8 +199,9 @@ def serve(block: bool = True):
         raise SystemExit("OFFICE_BENCH_FILE and OFFICE_GATE_KEY_FILE go together")
     if bf:
         _bench_startup(FileBench(bf, kf), pdir)
-    gate = Gate(DirPolicySource(Path(pdir)), Store(Path(db)), notify=webhook_notifier(),
-                bench=FileBench(bf, kf) if bf else None)
+    store, notify = Store(Path(db)), webhook_notifier()
+    gate = Gate(DirPolicySource(Path(pdir)), store, notify=notify, bench=FileBench(bf, kf) if bf else None,
+                constitution=_constitution(store, kf, notify))
     server = grpc.server(futures.ThreadPoolExecutor(max_workers=8))
     pb_grpc.add_ExtMcpServicer_to_server(ExtMcpService(gate), server)
     if server.add_insecure_port(addr) == 0 and not addr.startswith("unix:"):

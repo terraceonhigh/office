@@ -11,6 +11,8 @@
     office appeal CASE_ID --text REASON                   one appeal per case, to the appellate panel
     office docket                                         (a seat that sits as justice or clerk) cases to rule on
     office rule CASE_ID deny|leave|precedent|refer [--outcome allow|deny] [--vary A,B] [--hash H] --reason TEXT
+    office amendments                                     (a seat on an amendment court) open amendments
+    office amend_vote AMENDMENT_ID aye|nay --hash TO_HASH [--reason TEXT]
 
 The court commands go to the gateway's reserved `office` target, which the gate answers itself (SPEC 3.7). They
 print the gate's JSON answer; exit 0 done, 2 refused, 4 gateway unreachable or bad response.
@@ -334,6 +336,12 @@ def main(argv: list[str] | None = None) -> int:
     rl.add_argument("--vary", default="")
     rl.add_argument("--hash", default=None, help="the case's request_hash (required to vote to lift an absolute deny)")
     rl.add_argument("--reason", default="")
+    sub.add_parser("amendments", help="open amendments to the constitution you sit on")
+    av = sub.add_parser("amend_vote", help="vote on an amendment (agents only where the constitution allows it)")
+    av.add_argument("amendment_id")
+    av.add_argument("side", choices=("aye", "nay"))
+    av.add_argument("--hash", required=True, help="the target generation's manifest hash (office amendments)")
+    av.add_argument("--reason", default="")
     a = ap.parse_args(argv)
     if a.cmd == "context":
         return _context(a)
@@ -368,7 +376,7 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_TRANSPORT
 
 
-COURT_CMDS = ("warrants", "cases", "docket", "petition", "appeal", "rule")
+COURT_CMDS = ("warrants", "cases", "docket", "petition", "appeal", "rule", "amendments", "amend_vote")
 
 
 def court_args(a) -> dict:
@@ -376,6 +384,8 @@ def court_args(a) -> dict:
         return {"call_id": a.call_id, "text": a.text}
     if a.cmd == "appeal":
         return {"case_id": a.case_id, "text": a.text}
+    if a.cmd == "amend_vote":
+        return {"amendment_id": a.amendment_id, "side": a.side, "to_hash": a.hash, "reason": a.reason}
     if a.cmd == "rule":
         out = {"case_id": a.case_id, "verb": a.verb, "reason": a.reason}
         if a.outcome:

@@ -36,6 +36,12 @@ TOOLS = [
          "outcome": {"enum": ["allow", "deny"]}, "vary": {"type": "array", "items": _S}, "reason": _S,
          "request_hash": _S},
          "required": ["case_id", "verb"], "additionalProperties": False}},
+    {"name": "amendments", "description": "Open amendments to the constitution you sit on (binding or advisory).",
+     "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}},
+    {"name": "amend_vote", "description": "Vote aye or nay on an amendment; name the target's exact manifest hash.",
+     "inputSchema": {"type": "object", "properties": {
+         "amendment_id": _S, "side": {"enum": ["aye", "nay"]}, "to_hash": _S, "reason": _S},
+         "required": ["amendment_id", "side", "to_hash"], "additionalProperties": False}},
 ]
 
 
