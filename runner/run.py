@@ -15,6 +15,7 @@ moves forward, so it returns to the primary only between jobs, after its cooldow
     config  stop and alert, no failover                                       exit 2
     task    report, no failover                                               exit 1
     hung    no event for --liveness-s: kill the process group, retry once, then fail over
+    refusal the model declined the task: stop, no retry, no failover, no cooldown; sponsor alert         exit 7
     timeout an attempt ran past --attempt-max-s (default 4 h): kill the process group, fail over (no retry);
             the job ran past --job-max-s (default 12 h): kill it, stop, no further launch         exit 6
     every engine failed or cooling: stop                                      exit 3
@@ -27,7 +28,7 @@ Context requests: after an ok harness turn the runner applies a pending `office 
 from the seat folder (runner/context.py) and continues the job, at most --ctx-max-ops times per job.
 Exit codes: 0 ok, 1 task, 2 config (also: bad engine config or state file), 3 exhausted, 4 busy, 64 usage (bad
 flags or numbers, including --liveness-s not above OFFICE_BASH_MAX_TIMEOUT_S + 60), 5 stopped (SIGTERM, SIGINT or
-SIGHUP: the harness's process group is killed first), 6 job timeout (--job-max-s), 70 internal error (an uncaught
+SIGHUP: the harness's process group is killed first), 6 job timeout (--job-max-s), 7 refusal, 70 internal error (an uncaught
 exception in the runner itself; never 1, which means the task failed).
 """
 from __future__ import annotations
@@ -63,6 +64,7 @@ STATE_NAME = "runner-state.json"
 LOCK_NAME = ".runner.lock"
 COMMANDS_LOG = Path("scratch") / "office-bash" / "commands.jsonl"
 EXIT_OK, EXIT_TASK, EXIT_CONFIG, EXIT_EXHAUSTED, EXIT_BUSY, EXIT_USAGE = 0, 1, 2, 3, 4, 64
+EXIT_REFUSAL = 7                                     # the model refused; never retried on another engine
 EXIT_TIMEOUT = 6                                     # the job ran past --job-max-s
 EXIT_STOPPED = 5                                     # the runner got SIGTERM/SIGINT/SIGHUP; harness group killed
 EXIT_INTERNAL = 70                                   # EX_SOFTWARE: a bug in the runner, not the task's failure
@@ -155,7 +157,7 @@ class Attempt:
 
 @dataclass
 class JobResult:
-    status: str                       # ok | task | config | exhausted | busy | stopped | timeout
+    status: str                       # ok | task | config | exhausted | busy | stopped | timeout | refusal
     exit_code: int
     engine: str | None = None
     detail: str = ""
@@ -400,6 +402,9 @@ class Runner:
                     p.stdout.close()
             soft = [s for s in signals if s.soft and s.cls == C.QUOTA]
             done = next((s for s in signals if s.cls == C.OK and not s.soft), None)
+            refused = next((s for s in signals if s.cls == C.REFUSAL), None)
+            if (hung or overrun) and refused:
+                return refused, soft
             if (hung or overrun) and done:          # result already reported; it only hung on shutdown: not a rerun
                 return done, soft
             if overrun:
@@ -483,6 +488,8 @@ class Runner:
                     st.set_error(e.key, sig.cls, sig.detail, self.clock())
                 st.save()
                 why = f"{e.key}: {sig.cls}"
+                if sig.cls == C.REFUSAL:
+                    return self._refused(res, e, sig)
                 if sig.cls != C.OK and self._job_left() <= 0:
                     return self._job_timeout(res, e)
                 if sig.cls == C.OK:
@@ -495,6 +502,8 @@ class Runner:
                     elif req or bad:
                         ctx_ops += 1
                         launch = self._apply_context(e, prompt, req, bad, res)
+                        if launch is None:                       # the compact launch itself was refused
+                            return self._refused(res, e, C.Signal(C.REFUSAL, detail=res.attempts[-1].detail))
                         retries = hung_retried = 0
                         continue
                     res.status, res.exit_code, res.engine, res.detail = "ok", EXIT_OK, e.key, sig.detail
@@ -533,6 +542,14 @@ class Runner:
                 self.announce(f"engine {e.key} failed ({sig.cls}); switching to {nxt}")
         res.detail = "every engine failed: " + "; ".join(f"{a.engine} {a.cls}" for a in res.attempts)
         self.announce(res.detail)
+        return res
+
+    def _refused(self, res: JobResult, e: Engine, sig: C.Signal) -> JobResult:
+        """A refusal ends the job on this engine. Running the same task on another engine or vendor until one
+        complies would be policy-shopping, so that is a human's explicit decision, never automatic."""
+        res.status, res.exit_code, res.engine, res.detail = "refusal", EXIT_REFUSAL, e.key, sig.detail
+        self.announce(f"sponsor: engine {e.key} refused the task ({sig.detail}); a human may re-run it explicitly "
+                      f"on another engine")
         return res
 
     def _job_left(self) -> float:
@@ -593,7 +610,7 @@ class Runner:
         return self.context_prompt(prompt, e, why, note), {}
 
     def _apply_context(self, e: Engine, prompt: str, req: dict | None, bad: str | None,
-                       res: JobResult) -> tuple[str, dict]:
+                       res: JobResult) -> tuple[str, dict] | None:
         """The next launch for a consumed request. Claude: a fork cut at a checked safe point, a compacted fork, or
         the same session with a refusal. Anything unrecognised, and every other harness: fresh from handover.md."""
         sid = self.last_session if e.harness == "claude" else None
@@ -631,6 +648,8 @@ class Runner:
         sig, _ = self.attempt(e, COMPACT_PROMPT.format(note=one_line),
                               {"OFFICE_RESUME": sid, "OFFICE_FORK": "1", "OFFICE_RESUME_AT": safe[-1]})
         res.attempts.append(Attempt(e.key, sig.cls, f"context compact: {sig.detail}"))
+        if sig.cls == C.REFUSAL:
+            return None
         forked = self.last_session
         if sig.cls != C.OK or not forked or forked == sid:
             self.announce(f"context compact failed ({sig.cls}); reset instead")

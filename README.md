@@ -166,17 +166,26 @@ events, stderr and exit code. It is not a chain of ifs.
 | quota | usage limit, `rate_limit_event` rejected | cool until the reported reset (else `--quota-cooldown-s`); fail over | |
 | auth | 401, not logged in, `authentication_failed`, billing (on stderr: login phrases anywhere, broad words such as 401 or oauth only on the harness's own `Error:`/`ERROR`/`fatal:` lines [A]) | cool `--auth-cooldown-s`, alert the sponsor, fail over | |
 | config | unknown flag, binary missing, exit 126/127 | stop and alert, no failover | 2 |
+| refusal | claude `stop_reason: "refusal"` or a usage-policy error; codex content filter or a `refusal` item [A] | stop: no retry, no failover, no cooldown; tell the sponsor "engine X refused; a human may re-run it explicitly on another engine". Outranks every other signal, including a later success result | 7 |
 | task | the model's own failure, or anything unexplained | report, no failover | 1 |
 | hung | no event for `--liveness-s` (default 1200 s) | kill the process group, retry once, then fail over. If the success result was already seen, it is ok, not a rerun | |
 | timeout | one launch ran past `--attempt-max-s` (default 4 h), however chatty | kill the process group, fail over (no retry, no cooldown); ok if the success result was already seen | |
 | timeout | the job ran past `--job-max-s` (default 12 h), retries, backoff and failovers included | kill the process group, stop, no further launch | 6 |
 | (all failed or cooling) | | stop | 3 |
 
-Other exits: 4 busy (another job holds the seat), 5 stopped (see below), 6 job timeout, 64 usage (an unknown flag, or a number out of range: a
+Other exits: 4 busy (another job holds the seat), 5 stopped (see below), 6 job timeout, 7 refusal, 64 usage (an unknown flag, or a number out of range: a
 non-positive or non-finite `--liveness-s`, a negative backoff or cooldown, `--retry-max` above 100 and so on), 70
 internal (an uncaught exception in the runner itself, never 1, which means the task failed). Error detail is redacted (key-, JWT- and token-shaped
 strings) before it reaches the state file, the announce line or the JSON result. Announcements (switches, stops,
 sponsor alerts) go out as an Office tool call when `--announce-tool` / `OFFICE_ANNOUNCE_TOOL` is set.
+
+**Why a refusal never fails over.** Failover exists for engines that *cannot* run (quota, login, outage). A refusal
+means an engine *would not* run this task. Moving the same task down the array until some engine or vendor complies
+would be policy-shopping: the most permissive engine in the array would set the policy for the seat. So the runner
+stops and says so, and only a human re-runs the task elsewhere, as a deliberate choice. The engine is not cooled:
+the refusal says nothing about the engine's next, different job. The refusal shapes are synthetic fixtures [A]
+(`tests/fixtures/runner/README.md`); an unrecognised refusal falls through to task, which also stops without
+failover.
 
 **When the runner itself is stopped.** The harness runs in its own session, so killing the runner's process group
 does not reach it. Two things keep it from outliving the runner and overlapping the next job:

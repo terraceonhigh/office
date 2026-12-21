@@ -711,7 +711,7 @@ DESIGN section 9. `python -m runner check [--config FILE]` and `python -m runner
   markers carrying a 64-bit random tag, fresh per prompt and never one that occurs in the text; the prompt says only
   tagged markers are real, so a forged `--- end of context ---` stays inside the fence.
 - **Classifier** (`runner/classify.py`): rule tables over JSON events, stderr and exit code; the first
-  match per event wins, and across hard signals the priority is config, auth, quota, crash, retry, task.
+  match per event wins, and across hard signals the priority is refusal, config, auth, quota, crash, retry, task.
   - A retry signal seen *before* the last turn-ending event (claude `result`, codex `turn.completed`/`turn.failed`)
     was recovered from, so it is dropped: a codex "stream disconnected" `error` or a claude `assistant` `server_error`
     followed by a final task failure is task, not retry. A transient final outcome is still retry.
@@ -727,6 +727,7 @@ DESIGN section 9. `python -m runner check [--config FILE]` and `python -m runner
   | quota | cool until the reported reset (else `--quota-cooldown-s`), fail over | |
   | auth | cool `--auth-cooldown-s`, sponsor alert, fail over | |
   | config | stop and alert, no failover | 2 |
+  | refusal (claude `stop_reason: "refusal"`, usage-policy error text; codex content filter or `refusal` item [A]) | stop: no retry, no failover (that would be policy-shopping), no cooldown; sponsor alert "a human may re-run it explicitly on another engine"; outranks every other signal, even a later success | 7 |
   | task (also the default for anything unexplained) | report, no failover | 1 |
   | hung (no event for `--liveness-s`, default 1200) | kill the group, retry once, then fail over; ok if a success result was already seen | |
   | timeout: one launch past `--attempt-max-s` (default 14400), events or not | kill the group, fail over, no retry or cooldown; ok if a success result was already seen | |

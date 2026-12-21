@@ -914,3 +914,40 @@ def test_no_launch_after_the_job_deadline(rig):
     r._job_deadline = time.monotonic() - 1
     sig, _ = r.attempt(engines("claude/m1").engines[0], "do the task")
     assert sig.cls == C.TIMEOUT and not rig.launches()
+
+
+# --- refusal: stop, never fail over to an engine that might comply ------------------------------------------------
+
+from runner.run import EXIT_REFUSAL
+
+
+@pytest.mark.parametrize("harness,step", [
+    ("claude", {"fixture": "claude_refusal.jsonl"}),                       # stop_reason refusal, then "success"
+    ("claude", {"fixture": "claude_refusal_policy.jsonl", "exit": 1}),
+    ("codex", {"fixture": "codex_refusal.jsonl", "exit": 1}),
+    ("codex", {"fixture": "codex_refusal_item.jsonl"}),                    # refusal item, then turn.completed
+])
+def test_refusal_is_classified(rig, harness, step):
+    rig.script(f"{harness}/m", step)
+    sig, _ = rig.runner(engines(f"{harness}/m")).attempt(engines(f"{harness}/m").engines[0], "do the task")
+    assert sig.cls == C.REFUSAL, sig
+
+
+@pytest.mark.parametrize("first,fixture,exit_", [("claude/m1", "claude_refusal.jsonl", 0),
+                                                  ("codex/m2", "codex_refusal.jsonl", 1)])
+def test_refusal_stops_without_retry_failover_or_cooldown(rig, first, fixture, exit_):
+    other = "codex/m2" if first == "claude/m1" else "claude/m1"
+    rig.script(first, {"fixture": fixture, "exit": exit_})
+    rig.script(other, {"fixture": f"{other.split('/')[0]}_ok.jsonl"})
+    res = rig.runner(engines(first, other), retry_max=5).run("do the task")
+    assert (res.status, res.exit_code) == ("refusal", EXIT_REFUSAL)
+    assert len(rig.launches(first)) == 1 and not rig.launches(other) and not rig.sleeps
+    st = json.loads((rig.seat / STATE_NAME).read_text())["engines"].get(f"{first}/-/none", {})
+    assert not st.get("cooldown_until")
+    assert any("refused" in l and "re-run it explicitly on another engine" in l and first in l for l in rig.lines)
+
+
+def test_connection_refused_is_still_a_retry_not_a_refusal():
+    s = C.classify_event("codex", {"type": "turn.failed", "error": {"message": "connect ECONNREFUSED: connection "
+                                                                                "refused"}}, 90)
+    assert s.cls == C.RETRY

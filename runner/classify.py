@@ -27,10 +27,11 @@ import re
 from dataclasses import dataclass
 
 OK, RETRY, QUOTA, AUTH, CONFIG, TASK, HUNG, CRASH = "ok", "retry", "quota", "auth", "config", "task", "hung", "crash"
+REFUSAL = "refusal"          # the model declined the task: stop; never retry, never fail over (no policy-shopping)
 TIMEOUT = "timeout"                                   # decided by the runner: --attempt-max-s / --job-max-s
 # crash: the harness died by a signal (OOM kill, SIGSEGV, SIGABRT); fail over at once, no cooldown.
 CRASH_EXITS = {128 + 6, 128 + 9, 128 + 11}           # SIGABRT, SIGKILL, SIGSEGV relayed by a shell
-PRIORITY = (CONFIG, AUTH, QUOTA, CRASH, RETRY, TASK)        # when several hard signals fire, the first listed decides
+PRIORITY = (REFUSAL, CONFIG, AUTH, QUOTA, CRASH, RETRY, TASK)        # when several hard signals fire, the first listed decides
 DEFAULT = TASK                                       # unexplained failure: stop and report; never retry blindly
 
 
@@ -57,6 +58,8 @@ AUTHN_STRONG = R(r"invalid api key|invalid x-api-key|not logged in|please run /l
 HARNESS_ERROR_LINE = (r"^\s*(?:\S*\d\d:\d\d:\d\d\S*\s+)?"          # optional log timestamp (codex tracing) [A]
                       r"(?:error|fatal)\b\s*[:\[]?\s")
 AUTHN_ON_ERROR_LINE = R(HARNESS_ERROR_LINE + r".*(?:" + AUTHN.pattern + r")")
+# Model refusal / provider content filter. Deliberately narrow: "connection refused" is a network error, not this.
+REFUSAL_TEXT = R(r"content[_ ]?filter|content[_ ]policy|violates? (?:our |the )?usage polic|\brefusal\b")
 BADFLAGS = R(r"unknown option|unexpected argument|unrecognized (option|argument)|invalid value for"
              r"|^office-launch: |requires --verbose")
 EPOCH_IN_TEXT = R(r"\|(\d{10,13})\b")                # "Claude AI usage limit reached|1767225600" [A]
@@ -72,6 +75,17 @@ def redact(text: str) -> str:
 
 # (harness, {path: expected}, class, extras)
 EVENT_RULES = [
+    # --- refusals first: they outrank everything, including a later "success" result ---------------------
+    # claude: stop_reason "refusal" is a Messages API stop reason; its place in stream-json is [A].
+    ("claude", {"type": "assistant", "message.stop_reason": "refusal"}, REFUSAL, {}),
+    ("claude", {"type": "result", "stop_reason": "refusal"}, REFUSAL, {}),                    # [A]
+    ("claude", {"type": "result", "subtype": R(r"refusal")}, REFUSAL, {}),                    # [A]
+    ("claude", {"type": "assistant", "error": "refusal"}, REFUSAL, {}),                       # [A]
+    ("claude", {"type": "result", "is_error": True, "result": REFUSAL_TEXT}, REFUSAL, {}),    # [A] wording
+    # codex / OpenAI: content filter or a refusal item; all [A] (none observed)
+    ("codex", {"type": "item.completed", "item.type": "refusal"}, REFUSAL, {}),
+    *[("codex", {"type": t, p: REFUSAL_TEXT}, REFUSAL, {})
+      for t, p in (("turn.failed", "error.message"), ("error", "message"))],
     # --- claude stream-json -----------------------------------------------------------------------------
     ("claude", {"type": "result", "subtype": "success", "is_error": False}, OK, {}),
     ("claude", {"type": "rate_limit_event", "rate_limit_info.status": "rejected"}, QUOTA,
@@ -194,6 +208,9 @@ def decide(harness: str, signals: list[Signal], exit_code: int | None, stderr: s
            quota_used_pct: float) -> Signal:
     """Final class of one finished (not hung) attempt. Soft quota signals are returned by the caller separately."""
     sigs = [s for s in signals if not s.soft]
+    refused = next((s for s in sigs if s.cls == REFUSAL), None)
+    if refused:                                   # even if the turn then "succeeded": the model declined the task
+        return refused
     if exit_code == 0 and any(s.cls == OK for s in sigs):
         return next(s for s in sigs if s.cls == OK)
     last_final = max((i for i, s in enumerate(sigs) if s.final), default=-1)

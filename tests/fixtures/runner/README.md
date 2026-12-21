@@ -30,3 +30,9 @@ Where each shape comes from (21 Dec 2026, offline):
   one launch is [A]; the classifier must not let it outrank the final failure either way.
 - stderr lines in `tests/test_runner.py` CASES (`ERROR ...`, `Error: ...`, `WARN ...`): placeholder text in the
   shape of a harness's own error line [A]; no stderr was recorded live.
+- Refusal fixtures (added 21 Dec 2026, synthetic): `claude_refusal.jsonl` puts `stop_reason: "refusal"` (a
+  documented Messages API stop reason) on the stream-json `assistant` message; that claude -p carries it there, and
+  then still ends with `result/success`, is [A]. `claude_refusal_policy.jsonl` uses the CLI's "appears to violate our
+  Usage Policy" error text [A: wording as remembered]. `codex_refusal.jsonl` (a `content_filter` / usage-policy
+  `turn.failed`) and `codex_refusal_item.jsonl` (an item of type `refusal`, after the Responses API `refusal`
+  content type) are [A]: no codex refusal was observed.

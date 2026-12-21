@@ -1,0 +1,3 @@
+{"type":"thread.started","thread_id":"THREAD"}
+{"type":"turn.started"}
+{"type":"turn.failed","error":{"message":"Invalid prompt: your prompt was flagged as potentially violating our usage policy (content_filter). TEXT"}}
