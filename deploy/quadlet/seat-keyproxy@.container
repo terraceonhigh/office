@@ -17,8 +17,10 @@ After=seat@%i.service
 ContainerName=seat-%i-keyproxy
 Image=localhost/office-gateway:latest
 User=1103:1103
-# [A] quadlet 5.x: a `.container` name here joins that container's network namespace.
-Network=seat@%i.container
+# Joins the seat container's network namespace. Not `Network=seat@%i.container`: quadlet (checked with podman
+# 6.1.3) resolves a `.container` reference at generate time and finds no unit named `seat@%i.container` for a
+# template, so it refuses the file. `container:seat-%i` is passed to podman as-is and systemd expands %i.
+Network=container:seat-%i
 Volume=/etc/office/keyproxy/%i.toml:/etc/office/keyproxy.toml:ro,Z
 Secret=office-seat-%i-openrouter-key,type=mount,target=/run/keyproxy/openrouter.key,uid=1103,gid=1103,mode=0400
 ReadOnly=true

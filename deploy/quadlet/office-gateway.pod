@@ -10,7 +10,7 @@ PodName=office-gateway
 Network=office-seats.network
 # [A] the network the upstream tool servers and the OTel collector are on; adjust to the host.
 Network=podman
-# [A] makes the pod resolvable as office-gateway on office-seats.
+# Makes the pod resolvable as office-gateway on office-seats (checked on podman 6.1.3).
 NetworkAlias=office-gateway
 
 [Install]

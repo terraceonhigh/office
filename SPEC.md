@@ -547,7 +547,7 @@ belong to the host.
   network namespace on `office-seats` (alias `office-gateway`); config, JWKS and policies read-only;
   `SESSION_KEY` from a podman secret; the gate DB in a volume owned by the gate user.
 - **`deploy/quadlet/seat-keyproxy@.container`**: keyproxy in the seat container's network namespace
-  (`Network=seat@%i.container`), key from a podman secret, never in the seat.
+  (`Network=container:seat-%i`), key from a podman secret, never in the seat.
 - **`deploy/quadlet/office-egress.container`**: tinyproxy (GPL-2.0, unmodified image, not linked or vendored). It sits on both `office-seats` and the default network.
 - **`deploy/egress/tinyproxy.conf`** plus `deploy/egress/allow.txt`:
   - `FilterDefaultDeny Yes`, `FilterType ere`, `ConnectPort 443`.
@@ -836,16 +836,19 @@ authenticate the seat.
 - runner: the harness-error-line shape that gates broad stderr auth words is assumed [A]; a harness that prints a
   login failure on stderr in another shape, with no event, is classed task (stop and report), not auth;
 - runner: by default `runner-state.json`, `.runner.lock` and `runner-forks.json` are in the seat folder, so the seat
-  can change its own cooldowns. `--state-dir` plus `--harness-user` fixes that, and `seat@.container` uses both; that
-  unit has not been started yet [A]. The runner is then root in the seat container with SETUID, SETGID, KILL, CHOWN,
+  can change its own cooldowns. `--state-dir` plus `--harness-user` fixes that, and `seat@.container` uses both (booted
+  21 Dec 2026: state dir 0:0 0700, the harness as uid 1000 with no capabilities). The runner is then root in the seat container with SETUID, SETGID, KILL, CHOWN,
   DAC_OVERRIDE and FOWNER, so its own file handling in the seat folder must stay symlink-safe (it opens seat paths
   one component at a time with O_NOFOLLOW), and Python must not load code from the seat: it starts in `/seat` with
   `HOME=/seat/home`, so the image sets `PYTHONSAFEPATH=1` and `PYTHONNOUSERSITE=1`, and `office-runner` runs
   `cd / && python3 -s -P -m runner` (`-P` alone still runs a `.pth` from the user site; checked). `handover.md` is still seat-written content in the restart prompt (fenced, not trusted);
-- deploy: images (`deploy/images/*.Containerfile`) and units (`seat@`, `seat-keyproxy@`, `office-gateway.pod`,
-  `office-agentgateway`, `office-gate`) are hadolint-clean and unit-tested but not built or started [A]; the
-  quadlet features they rely on (`Network=<name>.container`, `NetworkAlias=` in a `.pod`, `Secret=` with
-  `uid`/`mode`) are unverified on a real Podman;
+- (Resolved 21 Dec 2026, rootless Podman 6.1.3: both images built and the units started. `NetworkAlias=` in a `.pod`
+  works (seats resolve `office-gateway`); `Secret=` with `uid`/`gid`/`mode` gives 1000:1000 0400 and 1103:1103 0400;
+  `Network=seat@%i.container` is refused by quadlet for a template, so the keyproxy unit uses
+  `Network=container:seat-%i`, and it rejoins the new namespace when the seat restarts. Two unit fixes from the boot:
+  quadlet has no optional `EnvironmentFile=-`, and agentgateway now `Wants=` the gate, since `Requires=` stopped it with
+  the gate.) Still [A]: `office-egress` (tinyproxy) has not been started, and the gateway pod's second network
+  (`Network=podman`, for upstreams and OTel) was left out of the boot;
 - keyproxy: no seat authentication; bind it where only that seat can connect;
 - agentgateway runs the gate before its `mcpAuthorization` rules. While the gateway config lags a policy edit, a
   call the rules would block can still be decided by the gate first: an allow there counts toward caps (and an

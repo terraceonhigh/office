@@ -4,8 +4,8 @@
 #
 # No credentials are baked in: policies, the JWKS, the agentgateway config, the gate DB, keyproxy configs and keys
 # are all mounted (or passed as podman secrets) at run time.
-# [A] not built here (no podman in the build environment); hadolint-clean. linux/amd64 only as written. Pin the
-# base image by digest when deploying.
+# Built with podman 6.1.3 on 21 Dec 2026 (287 MB); hadolint-clean. linux/amd64 only as written. Pin the base image by
+# digest when deploying.
 FROM docker.io/library/debian:13-slim
 
 # agentgateway: the release binary the live smoke ran against (tests/test_live_agentgateway.py), checksum-verified.

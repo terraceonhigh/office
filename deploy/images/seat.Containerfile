@@ -7,11 +7,11 @@
 #     quadlet adds, and keeps its state in /run/office-runner, a volume the seat user cannot write;
 #   - `seat` (uid 1000) runs the harness and office.bash: the runner drops to it (--harness-user), which also
 #     clears every capability (capabilities(7): a 0 -> non-zero uid change empties all sets).
-# [A] not built here (no podman in the build environment); hadolint-clean. Pin the base image by digest when deploying.
+# Built with podman 6.1.3 on 21 Dec 2026 (1.71 GB); hadolint-clean. Pin the base image by digest when deploying.
 FROM docker.io/library/debian:13-slim
 
-# Harness versions. codex 0.179.0 and opencode 2.6.6 were checked (launchers/README.md); claude's npm package and
-# its install behaviour are [A] (the launcher flags were checked against claude 2.1.353).
+# Harness versions. codex 0.179.0 and opencode 2.6.6 were checked (launchers/README.md); claude 2.1.353 installs from
+# npm as below (`claude --version` in the built image: 2.1.353), and the launcher flags were checked against it.
 ARG CODEX_VERSION=0.179.0
 ARG CLAUDE_VERSION=2.1.353
 ARG OPENCODE_VERSION=2.6.6
@@ -29,7 +29,7 @@ RUN apt-get update \
 # --ignore-scripts is enough for 0.179.0: the native binary ships in the optional dependency.
 RUN npm install -g --ignore-scripts --no-audit --no-fund "@openai/codex@${CODEX_VERSION}" \
  && npm cache clean --force
-# claude [A]: package name and whether its install script must run are unverified here.
+# claude: installed with its install script (checked 21 Dec 2026; whether it is needed was not tested).
 RUN npm install -g --no-audit --no-fund "@anthropic-ai/claude-code@${CLAUDE_VERSION}" \
  && npm cache clean --force
 # opencode: the official release binary (the npm package lags behind), checksum-verified.

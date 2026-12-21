@@ -8,7 +8,10 @@
 #   - podman secret create office-agentgateway-session-key <file holding 64 hex characters>
 [Unit]
 Description=Office agentgateway
-Requires=office-gate.service
+# Wants=, not Requires=: with Requires=, stopping the gate unit also stopped agentgateway (seen on podman 6.1.3), so
+# seats got a connection error instead of the failClosed deny, and every gate restart dropped the MCP sessions. The
+# gateway refuses every tools/call while the gate is down ("guardrail check failed").
+Wants=office-gate.service
 After=office-gate.service
 
 [Container]

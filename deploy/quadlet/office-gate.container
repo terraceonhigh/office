@@ -2,7 +2,8 @@
 # only writer of the approvals + audit DB. Policies are mounted read-only here and never into a seat.
 # Approvals: podman exec office-gate python -m gate.approve_cli --db /var/lib/office/gate.db \
 #              --policies /etc/office/policies list | show ID | approve ID --as you@example.org
-# Optional webhook: put OFFICE_APPROVAL_WEBHOOK=https://... in /etc/office/gate.env.
+# /etc/office/gate.env must exist (it may be empty); for the optional webhook put OFFICE_APPROVAL_WEBHOOK=https://...
+# in it. Quadlet has no optional `EnvironmentFile=-path`: it reads the `-` as part of a relative path (podman 6.1.3).
 [Unit]
 Description=Office gate (policy, approvals, caps, audit)
 
@@ -12,7 +13,7 @@ Pod=office-gateway.pod
 Image=localhost/office-gateway:latest
 User=1102:1102
 Environment=OFFICE_GATE_DB=/var/lib/office/gate.db OFFICE_POLICY_DIR=/etc/office/policies OFFICE_GATE_LISTEN=127.0.0.1:9070
-EnvironmentFile=-/etc/office/gate.env
+EnvironmentFile=/etc/office/gate.env
 # The DB directory: owned by the gate user (U), owner-only.
 Volume=/srv/office/gate:/var/lib/office:Z,U
 Volume=/etc/office/policies:/etc/office/policies:ro,Z

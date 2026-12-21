@@ -172,7 +172,7 @@ def test_gateway_pod_users_and_mounts():
     assert "target=SESSION_KEY" in agw and "SESSION_KEY=" not in agw.replace("target=SESSION_KEY", "")
     assert "OFFICE_GATE_LISTEN=127.0.0.1:9070" in gate
     assert "/etc/office/policies:/etc/office/policies:ro" in gate
-    assert _keys(kp, "Network") == ["seat@%i.container"]                             # the seat's own netns only
+    assert _keys(kp, "Network") == ["container:seat-%i"]                             # the seat's own netns only
     assert "target=/run/keyproxy/openrouter.key" in kp
     for name, text in units.items():
         if name.startswith("seat@"):

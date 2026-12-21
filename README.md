@@ -11,8 +11,10 @@ See [docs/DESIGN.md](docs/DESIGN.md) for the full design, [docs/V1-SCOPE.md](doc
 and [SPEC.md](SPEC.md) for the contract each component is built and tested against.
 
 Status: v1 is built and tested offline. The gateway path (agentgateway v1.8.1, the gate over ExtMcp, the `office`
-CLI) has been smoke-tested live on loopback (`tests/test_live_agentgateway.py`, opt-in). It has not yet run on a
-Podman host or under a real harness.
+CLI) has been smoke-tested live on loopback (`tests/test_live_agentgateway.py`, opt-in). On 21 Dec 2026 both images
+were built and the gateway pod plus one seat and its keyproxy were booted from these quadlets on rootless Podman
+6.1.3, and the same checks passed inside the pod (per-seat tools, pending/approve/run-once, gate down fails closed,
+office.bash walls, root runner with the harness as uid 1000). The harness there was a stub; no model has run in a seat yet.
 
 ## How a call flows
 
@@ -69,7 +71,8 @@ python3 -m venv .venv
    port is theirs alone); each seat is `seat@<seat>`, plus `seat-keyproxy@<seat>` (in the seat's own network
    namespace) for a `key:` engine. Create `/etc/office/seats/<seat>.env` from `deploy/seat.env.example` and
    `/etc/office/seats/<seat>.engines.toml`, then run `systemctl start seat@<seat>`. To give a seat a job, run
-   `podman exec seat-<seat> office-runner run "<prompt>"`. [A] Not yet built or started on a Podman host.
+   `podman exec seat-<seat> office-runner run "<prompt>"`. Create `/etc/office/gate.env` too (it may be empty).
+   Booted once on rootless Podman 6.1.3 (`~/.config/containers/systemd/`, host paths moved under the user's home).
 6. **Approvals.** The webhook receives each new pending approval as JSON. Decide on the gate host with
    `python -m gate.approve_cli list | show ID | approve ID --as you@example.org | reject ID --as ...`.
 7. **Freeze a seat.** Remove the seat's key from the JWKS file and reload the gateway: that is what stops its calls.
@@ -286,8 +289,8 @@ availability for real OpenRouter ids without catalogue egress (`launchers/openco
 - It does not authenticate the approver. `--as` is free text, and only access to the gate host and DB guards it.
 - It does not hide tool arguments from the audit sinks. The stderr audit line and the webhook body both carry
   arguments, so treat both as sensitive.
-- It does not ship a JWT issuer. The seat image, the gateway image and the pod units ship but have not been built
-  or started yet [A].
+- It does not ship a JWT issuer. The images and the pod and seat units have been built and booted once (rootless Podman
+  6.1.3, stub harness); the egress proxy unit has not been started [A].
 - In-seat cwd confinement and the env filter are not security boundaries: `cd /` works.
 - Verified live on loopback with agentgateway v1.8.1 (`OFFICE_SMOKE=1 OFFICE_AGENTGATEWAY_BIN=... pytest
   tests/test_live_agentgateway.py`): per-seat tool hiding; a forged JWT gets 401; pending, approve, exactly one
