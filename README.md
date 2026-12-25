@@ -10,6 +10,9 @@ An open-source control plane for AI agent seats.
 See [docs/DESIGN.md](docs/DESIGN.md) for the full design, [docs/V1-SCOPE.md](docs/V1-SCOPE.md) for what v1 builds,
 and [SPEC.md](SPEC.md) for the contract each component is built and tested against.
 
+**Early software.** It has had no outside security review and has known open problems. Don't put it in front of anything
+you can't afford to lose yet.
+
 Status: v1 is built and tested offline. The gateway path (agentgateway v1.8.1, the gate over ExtMcp, the `office`
 CLI) has been smoke-tested live on loopback (`tests/test_live_agentgateway.py`, opt-in). On 21 Dec 2026 both images
 were built and the gateway pod plus one seat and its keyproxy were booted from these quadlets on rootless Podman
@@ -881,3 +884,7 @@ comment instead of a blind re-run, because their side effects are unknown.
 outbound call. Each line records `subject` (the labeller), `reporter` and `actor` (the seat, or `tickets-adapter`).
 The gate's own audit takes its subject from the seat JWT's `office_subject` claim only, so the gate does not see the
 per-ticket subject. That needs a per-job JWT (see Open risks).
+
+## Licence
+
+MIT, see [LICENSE](LICENSE). Vendored code keeps its own licence: see [THIRD_PARTY.md](THIRD_PARTY.md).
